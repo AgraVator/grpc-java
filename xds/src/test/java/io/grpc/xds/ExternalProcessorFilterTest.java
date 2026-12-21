@@ -89,6 +89,7 @@ public class ExternalProcessorFilterTest {
     filterContext = Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(bootstrapInfo)
         .serverInfo(serverInfo)
+        .filterRegistry(FilterRegistry.getDefaultRegistry())
         .build();
   }
 

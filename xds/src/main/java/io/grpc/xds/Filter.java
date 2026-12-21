@@ -17,13 +17,17 @@
 package io.grpc.xds;
 
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
+import com.github.udpa.udpa.type.v1.TypedStruct;
 import com.google.auto.value.AutoValue;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
+import com.google.protobuf.Any;
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
@@ -40,14 +44,20 @@ import io.grpc.ServerInterceptor;
 import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import java.io.Closeable;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -64,6 +74,115 @@ interface Filter extends Closeable {
   /** Represents an opaque data structure holding configuration for a filter. */
   interface FilterConfig {
     String typeUrl();
+
+    /**
+     * Direct nested filter configs that this config may run on the specified side ({@code isServer}
+     * {@code false} for client, {@code true} for server). Configs whose execution is unsupported on
+     * that side must be omitted so they are not instantiated.
+     */
+    default List<NamedFilterConfig> directNestedFilterConfigs(boolean isServer) {
+      return Collections.emptyList();
+    }
+  }
+
+  /** Result of unwrapping a UDPA or xDS {@code TypedStruct} envelope, if present. */
+  final class UnpackedFilterConfig {
+    final String typeUrl;
+    final Message rawConfig;
+
+    UnpackedFilterConfig(String typeUrl, Message rawConfig) {
+      this.typeUrl = typeUrl;
+      this.rawConfig = rawConfig;
+    }
+  }
+
+  /**
+   * Unwraps a {@code udpa.type.v1.TypedStruct} or {@code xds.type.v3.TypedStruct} {@link Any} into
+   * its inner type URL and {@link com.google.protobuf.Struct} value; returns {@code any} as-is
+   * otherwise.
+   */
+  static UnpackedFilterConfig unpackTypedStruct(Any any) throws InvalidProtocolBufferException {
+    String typeUrl = any.getTypeUrl();
+    if ("type.googleapis.com/udpa.type.v1.TypedStruct".equals(typeUrl)) {
+      TypedStruct typedStruct = any.unpack(TypedStruct.class);
+      return new UnpackedFilterConfig(typedStruct.getTypeUrl(), typedStruct.getValue());
+    }
+    if ("type.googleapis.com/xds.type.v3.TypedStruct".equals(typeUrl)) {
+      com.github.xds.type.v3.TypedStruct typedStruct =
+          any.unpack(com.github.xds.type.v3.TypedStruct.class);
+      return new UnpackedFilterConfig(typedStruct.getTypeUrl(), typedStruct.getValue());
+    }
+    return new UnpackedFilterConfig(typeUrl, any);
+  }
+
+  /**
+   * Collects every filter config that needs an active {@link Filter} instance: the HCM's top-level
+   * configs, their transitive nested configs for this side, and the transitive nested configs of
+   * compatible per-vhost, per-route, and (on client) per-cluster-weight overrides. Returned entries
+   * are deduplicated by {@link NamedFilterConfig#filterStateKey()}.
+   */
+  static List<NamedFilterConfig> collectAllFilterConfigs(
+      @Nullable List<NamedFilterConfig> hcmConfigs,
+      @Nullable List<VirtualHost> vhosts,
+      boolean isServer,
+      FilterRegistry filterRegistry) {
+    if (hcmConfigs == null) {
+      return ImmutableList.of();
+    }
+    Map<String, NamedFilterConfig> collected = new LinkedHashMap<>();
+    Map<String, FilterConfig> topLevelByName = new HashMap<>();
+    Deque<FilterConfig> toExpand = new ArrayDeque<>();
+    // Identity-keyed so distinct FilterConfig instances sharing a filterStateKey() still expand
+    // all of their transitive children.
+    Set<FilterConfig> expanded = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    for (NamedFilterConfig top : hcmConfigs) {
+      collected.putIfAbsent(top.filterStateKey(), top);
+      topLevelByName.put(top.name, top.filterConfig);
+      if (expanded.add(top.filterConfig)) {
+        toExpand.add(top.filterConfig);
+      }
+    }
+
+    if (vhosts != null) {
+      Consumer<Map<String, FilterConfig>> enqueueOverrides = overrides -> {
+        for (Map.Entry<String, FilterConfig> entry : overrides.entrySet()) {
+          FilterConfig topConfig = topLevelByName.get(entry.getKey());
+          FilterConfig override = entry.getValue();
+          if (topConfig != null
+              && isCompatibleOverride(topConfig, override, filterRegistry)
+              && expanded.add(override)) {
+            toExpand.add(override);
+          }
+        }
+      };
+      boolean includeWeightedClusters = !isServer;
+      for (VirtualHost vhost : vhosts) {
+        enqueueOverrides.accept(vhost.filterConfigOverrides());
+        for (VirtualHost.Route route : vhost.routes()) {
+          enqueueOverrides.accept(route.filterConfigOverrides());
+          if (includeWeightedClusters
+              && route.routeAction() != null
+              && route.routeAction().weightedClusters() != null) {
+            for (VirtualHost.Route.RouteAction.ClusterWeight weight
+                : route.routeAction().weightedClusters()) {
+              enqueueOverrides.accept(weight.filterConfigOverrides());
+            }
+          }
+        }
+      }
+    }
+
+    while (!toExpand.isEmpty()) {
+      FilterConfig current = toExpand.poll();
+      for (NamedFilterConfig nested : current.directNestedFilterConfigs(isServer)) {
+        collected.putIfAbsent(nested.filterStateKey(), nested);
+        if (expanded.add(nested.filterConfig)) {
+          toExpand.add(nested.filterConfig);
+        }
+      }
+    }
+    return ImmutableList.copyOf(collected.values());
   }
 
   /**
@@ -485,12 +604,27 @@ interface Filter extends Closeable {
   /** Context carrying dynamic metadata for a filter. */
   @AutoValue
   abstract static class FilterConfigParseContext {
+    /**
+     * Maximum recursion depth permitted when parsing nested HTTP filter configs, per gRFC A103.
+     */
+    static final int MAX_RECURSION_DEPTH = 8;
+
     abstract BootstrapInfo bootstrapInfo();
 
     abstract ServerInfo serverInfo();
 
+    /**
+     * Number of enclosing filter configs surrounding the config currently being parsed (0 at top
+     * level).
+     */
+    abstract int recursionDepth();
+
+    abstract FilterRegistry filterRegistry();
+
+    abstract Builder toBuilder();
+
     static Builder builder() {
-      return new AutoValue_Filter_FilterConfigParseContext.Builder();
+      return new AutoValue_Filter_FilterConfigParseContext.Builder().recursionDepth(0);
     }
 
     @AutoValue.Builder
@@ -499,7 +633,20 @@ interface Filter extends Closeable {
 
       abstract Builder serverInfo(ServerInfo info);
 
-      abstract FilterConfigParseContext build();
+      abstract Builder recursionDepth(int depth);
+
+      abstract Builder filterRegistry(FilterRegistry filterRegistry);
+
+      abstract FilterConfigParseContext autoBuild();
+
+      final FilterConfigParseContext build() {
+        FilterConfigParseContext context = autoBuild();
+        checkArgument(
+            context.recursionDepth() >= 0,
+            "recursionDepth must be non-negative: %s",
+            context.recursionDepth());
+        return context;
+      }
     }
   }
 

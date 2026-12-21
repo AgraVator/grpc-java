@@ -699,9 +699,14 @@ final class XdsNameResolver extends NameResolver {
       ImmutableList<NamedFilterConfig> filterConfigs = httpConnectionManager.httpFilterConfigs();
       long streamDurationNano = httpConnectionManager.httpMaxStreamDurationNano();
 
+      List<NamedFilterConfig> allFilterConfigs = Filter.collectAllFilterConfigs(
+          filterConfigs,
+          virtualHost != null ? Collections.singletonList(virtualHost) : null,
+          /* isServer= */ false,
+          filterRegistry);
       StagedFilters staged = Filter.stageFilters(
           activeFilters,
-          filterConfigs,
+          allFilterConfigs,
           filterRegistry,
           cfg -> FilterContext.create(cfg.name, nameResolverArgs.getMetricRecorder()));
       updateRoutes(updateOrStatus, virtualHost, streamDurationNano, filterConfigs, staged);

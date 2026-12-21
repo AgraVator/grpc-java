@@ -18,6 +18,25 @@ package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+import static io.grpc.xds.CompositeFilterTestHelpers.COMPOSITE_FLAG;
+import static io.grpc.xds.CompositeFilterTestHelpers.EXT_PROC_FLAG;
+import static io.grpc.xds.CompositeFilterTestHelpers.child;
+import static io.grpc.xds.CompositeFilterTestHelpers.compositeAny;
+import static io.grpc.xds.CompositeFilterTestHelpers.compositeAnyRunning;
+import static io.grpc.xds.CompositeFilterTestHelpers.execute;
+import static io.grpc.xds.CompositeFilterTestHelpers.executeChain;
+import static io.grpc.xds.CompositeFilterTestHelpers.executeSampled;
+import static io.grpc.xds.CompositeFilterTestHelpers.executeStatefulChain;
+import static io.grpc.xds.CompositeFilterTestHelpers.extProcConfig;
+import static io.grpc.xds.CompositeFilterTestHelpers.headerMatcher;
+import static io.grpc.xds.CompositeFilterTestHelpers.matcherList;
+import static io.grpc.xds.CompositeFilterTestHelpers.parseComposite;
+import static io.grpc.xds.CompositeFilterTestHelpers.parseCompositeOverride;
+import static io.grpc.xds.CompositeFilterTestHelpers.perRouteAnyRunning;
+import static io.grpc.xds.CompositeFilterTestHelpers.skip;
+import static io.grpc.xds.CompositeFilterTestHelpers.statefulChild;
+import static io.grpc.xds.CompositeFilterTestHelpers.stubbedChannelExtProcProvider;
+import static io.grpc.xds.CompositeFilterTestHelpers.withSystemProperty;
 import static io.grpc.xds.FaultFilter.HEADER_ABORT_GRPC_STATUS_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_ABORT_HTTP_STATUS_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_ABORT_PERCENTAGE_KEY;
@@ -44,9 +63,11 @@ import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import com.google.protobuf.Any;
 import com.google.protobuf.Message;
 import com.google.protobuf.util.Durations;
 import com.google.re2j.Pattern;
+import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ProcessingMode;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ChannelConfigurator;
@@ -92,6 +113,8 @@ import io.grpc.stub.ClientCalls;
 import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.testing.TestMethodDescriptors;
 import io.grpc.xds.ClusterSpecifierPlugin.NamedPluginConfig;
+import io.grpc.xds.CompositeFilter.CompositeFilterConfig;
+import io.grpc.xds.CompositeFilterTestHelpers.PropertyScope;
 import io.grpc.xds.FaultConfig.FaultAbort;
 import io.grpc.xds.FaultConfig.FaultDelay;
 import io.grpc.xds.Filter.ClientBuildContext;
@@ -3984,5 +4007,292 @@ public class XdsNameResolverTest {
         .isNotSameInstanceAs(call1.methodDescriptor.getRequestMarshaller());
     assertThat(testCall.methodDescriptor.getResponseMarshaller())
         .isNotSameInstanceAs(call1.methodDescriptor.getResponseMarshaller());
+  }
+
+  @Test
+  public void compositeFilter_wrongSideNestedFilter_notInstantiated_andMatchedFailsUnavailable() {
+    String serverOnlyType = "type.googleapis.com/grpc.test.ServerOnlyFilter";
+    AtomicInteger serverOnlyNewInstanceCount = new AtomicInteger();
+    Filter.Provider serverOnlyProvider = new Filter.Provider() {
+      @Override
+      public String[] typeUrls() {
+        return new String[] {serverOnlyType};
+      }
+
+      @Override
+      public boolean isServerFilter() {
+        return true;
+      }
+
+      @Override
+      public Filter newInstance(FilterContext context) {
+        serverOnlyNewInstanceCount.incrementAndGet();
+        throw new AssertionError("Server-only filter must never be instantiated on client");
+      }
+
+      @Override
+      public io.grpc.xds.ConfigOrError<FilterConfig> parseFilterConfig(
+          Message rawProtoMessage, FilterConfigParseContext context) {
+        return io.grpc.xds.ConfigOrError.fromConfig(() -> serverOnlyType);
+      }
+
+      @Override
+      public io.grpc.xds.ConfigOrError<FilterConfig> parseFilterConfigOverride(
+          Message rawProtoMessage, FilterConfigParseContext context) {
+        return io.grpc.xds.ConfigOrError.fromConfig(() -> serverOnlyType);
+      }
+    };
+
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
+      StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+      CompositeFilter.Provider compositeProvider = new CompositeFilter.Provider();
+      FilterRegistry registry = FilterRegistry.newRegistry().register(
+          compositeProvider, serverOnlyProvider, statefulProvider, ROUTER_FILTER_PROVIDER);
+
+      Any serverOnlyAny = Any.newBuilder().setTypeUrl(serverOnlyType).build();
+      Any statefulAny = Any.newBuilder().setTypeUrl(StatefulFilter.DEFAULT_TYPE_URL).build();
+
+      CompositeFilterConfig topComposite = parseComposite(registry, compositeAny(matcherList(
+          headerMatcher("x-case", "lds-wrong", execute("srv-lds", serverOnlyAny)),
+          headerMatcher("x-case", "lds-chain", executeChain(
+              statefulChild("sf-in-wrong-chain", StatefulFilter.DEFAULT_TYPE_URL),
+              child("srv-chain", serverOnlyAny))),
+          headerMatcher("x-case", "lds-zero", executeSampled("srv-zero", 0, serverOnlyAny)),
+          headerMatcher("x-case", "lds-ok", execute("sf-good", statefulAny)))));
+      CompositeFilterConfig rdsOverride =
+          parseCompositeOverride(registry, perRouteAnyRunning(execute("srv-rds", serverOnlyAny)));
+      CompositeFilterConfig weightOverride = parseCompositeOverride(registry,
+          perRouteAnyRunning(executeChain(
+              statefulChild("sf-wt-wrong", StatefulFilter.DEFAULT_TYPE_URL),
+              child("srv-wt", serverOnlyAny))));
+
+      resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+          syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+          metricRecorder, nameResolverArgs);
+      resolver.start(mockListener);
+      FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+      Route route1 = Route.forAction(
+          RouteMatch.withPathExactOnly("/svc/r1"),
+          RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
+          NO_FILTER_OVERRIDES);
+      Route route2RdsOverride = Route.forAction(
+          RouteMatch.withPathExactOnly("/svc/r2"),
+          RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
+          ImmutableMap.of("comp", rdsOverride));
+      Route route3WeightOverride = Route.forAction(
+          RouteMatch.withPathExactOnly("/svc/r3"),
+          RouteAction.forWeightedClusters(
+              ImmutableList.of(ClusterWeight.create(
+                  cluster1, 100, ImmutableMap.of("comp", weightOverride))),
+              NO_HASH_POLICIES, null, null, false),
+          NO_FILTER_OVERRIDES);
+      VirtualHost vhost = VirtualHost.create(
+          "vh-wrong-side",
+          ImmutableList.of(expectedLdsResourceName),
+          ImmutableList.of(route1, route2RdsOverride, route3WeightOverride),
+          NO_FILTER_OVERRIDES);
+
+      xdsClient.deliverLdsUpdateForRdsNameWithFilters(RDS_RESOURCE_NAME, ImmutableList.of(
+          new NamedFilterConfig("comp", topComposite),
+          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
+      xdsClient.deliverRdsUpdate(RDS_RESOURCE_NAME, ImmutableList.of(vhost));
+      createAndDeliverClusterUpdates(xdsClient, cluster1);
+
+      // Wrong-side filter was never instantiated; only the valid client-side child was created.
+      assertThat(serverOnlyNewInstanceCount.get()).isEqualTo(0);
+      assertThat(statefulProvider.getAllInstances()).hasSize(1);
+
+      verify(mockListener, atLeast(1)).onResult2(resolutionResultCaptor.capture());
+      InternalConfigSelector selector =
+          resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+      MethodDescriptor<Void, Void> r1Method = TestMethodDescriptors.voidMethod().toBuilder()
+          .setFullMethodName("svc/r1").build();
+      MethodDescriptor<Void, Void> r2Method = TestMethodDescriptors.voidMethod().toBuilder()
+          .setFullMethodName("svc/r2").build();
+      MethodDescriptor<Void, Void> r3Method = TestMethodDescriptors.voidMethod().toBuilder()
+          .setFullMethodName("svc/r3").build();
+
+      // LDS wrong-side singleton -> UNAVAILABLE.
+      verifyRpcFailed(
+          startNewCall(r1Method, selector, ImmutableMap.of("x-case", "lds-wrong"),
+              CallOptions.DEFAULT),
+          Status.UNAVAILABLE.withDescription("Filter srv-lds is not supported on client side"));
+      // LDS [supported, wrong-side] chain -> UNAVAILABLE.
+      verifyRpcFailed(
+          startNewCall(r1Method, selector, ImmutableMap.of("x-case", "lds-chain"),
+              CallOptions.DEFAULT),
+          Status.UNAVAILABLE.withDescription("Filter srv-chain is not supported on client side"));
+      // LDS wrong-side with sample_percent=0 -> OK passthrough!
+      verifyRpcSucceeded(
+          startNewCall(r1Method, selector, ImmutableMap.of("x-case", "lds-zero"),
+              CallOptions.DEFAULT));
+      // LDS valid client child -> OK.
+      verifyRpcSucceeded(
+          startNewCall(r1Method, selector, ImmutableMap.of("x-case", "lds-ok"),
+              CallOptions.DEFAULT));
+      // RDS route override wrong-side -> UNAVAILABLE.
+      verifyRpcFailed(
+          startNewCall(r2Method, selector, Collections.emptyMap(), CallOptions.DEFAULT),
+          Status.UNAVAILABLE.withDescription("Filter srv-rds is not supported on client side"));
+      // Weighted-cluster override [supported, wrong-side] -> UNAVAILABLE.
+      verifyRpcFailed(
+          startNewCall(r3Method, selector, Collections.emptyMap(), CallOptions.DEFAULT),
+          Status.UNAVAILABLE.withDescription("Filter srv-wt is not supported on client side"));
+
+      assertThat(serverOnlyNewInstanceCount.get()).isEqualTo(0);
+    }
+  }
+
+  @Test
+  public void compositeFilter_nestedExternalProcessor_enablesRawMessageInterceptor() {
+    try (PropertyScope compFlag = withSystemProperty(COMPOSITE_FLAG, "true");
+        PropertyScope extProcFlag = withSystemProperty(EXT_PROC_FLAG, "true")) {
+      String nullChildType = "type.googleapis.com/grpc.test.CompositeNullPayloadChild";
+      ClientLifecycleFilterProvider nullChildProvider =
+          new ClientLifecycleFilterProvider(nullChildType);
+      AtomicInteger nullChildBuilds = new AtomicInteger();
+      nullChildProvider.onBuild = (ctx, cfg) -> {
+        nullChildBuilds.incrementAndGet();
+        ctx.requireRequestPayloadAccess();
+        ctx.requireResponsePayloadAccess();
+        return null;
+      };
+
+      FilterRegistry registry = FilterRegistry.newRegistry().register(
+          new CompositeFilter.Provider(),
+          stubbedChannelExtProcProvider(),
+          nullChildProvider,
+          ROUTER_FILTER_PROVIDER);
+
+      resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+          syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+          metricRecorder, nameResolverArgs);
+      resolver.start(mockListener);
+      FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+      NamedFilterConfig routerCfg =
+          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+      // 1. Real ExternalProcessorFilter with GRPC request+response body modes nested inside
+      //    CompositeFilter enables RawMessageClientInterceptor for both marshallers (even when an
+      //    RPC takes the skip branch, because RawMessageClientInterceptor wraps the route outside
+      //    CompositeFilter before per-RPC matching runs).
+      CompositeFilterConfig extProcBothCfg = parseComposite(registry, compositeAny(matcherList(
+          skip(),
+          headerMatcher("x-ep", "yes", execute("ep", extProcConfig(ProcessingMode.newBuilder()
+              .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+              .setResponseBodyMode(ProcessingMode.BodySendMode.GRPC)
+              .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND)
+              .build()))))));
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig("comp", extProcBothCfg), routerCfg));
+      createAndDeliverClusterUpdates(xdsClient, cluster1);
+      assertClusterResolutionResult(call1, cluster1);
+      assertThat(testCall.methodDescriptor.getRequestMarshaller())
+          .isNotSameInstanceAs(call1.methodDescriptor.getRequestMarshaller());
+      assertThat(testCall.methodDescriptor.getResponseMarshaller())
+          .isNotSameInstanceAs(call1.methodDescriptor.getResponseMarshaller());
+
+      // 2. Real ExternalProcessorFilter with NONE body modes does NOT enable raw-message wrapper.
+      CompositeFilterConfig extProcNoneCfg = parseComposite(registry, compositeAny(matcherList(
+          skip(),
+          headerMatcher("x-ep", "yes", execute("ep", extProcConfig(ProcessingMode.newBuilder()
+              .setRequestBodyMode(ProcessingMode.BodySendMode.NONE)
+              .setResponseBodyMode(ProcessingMode.BodySendMode.NONE)
+              .build()))))));
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig("comp", extProcNoneCfg), routerCfg));
+      assertClusterResolutionResult(call1, cluster1);
+      assertThat(testCall.methodDescriptor).isSameInstanceAs(call1.methodDescriptor);
+
+      // 3. Nested child inside CompositeFilter that requests payload flags but returns null
+      //    interceptor does NOT merge payload flags or enable RawMessageClientInterceptor.
+      CompositeFilterConfig nullChildCfg = parseComposite(registry, compositeAnyRunning(
+          execute("null-child", Any.newBuilder().setTypeUrl(nullChildType).build())));
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig("comp", nullChildCfg), routerCfg));
+      assertThat(nullChildBuilds.get()).isEqualTo(1);
+      assertClusterResolutionResult(call1, cluster1);
+      assertThat(testCall.methodDescriptor).isSameInstanceAs(call1.methodDescriptor);
+    }
+  }
+
+  @Test
+  public void compositeFilter_sameFilterStateKeyDistinctChildren_andLifecycle() {
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
+      StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+      CompositeFilter.Provider compositeProvider = new CompositeFilter.Provider();
+      FilterRegistry registry = FilterRegistry.newRegistry().register(
+          compositeProvider,
+          statefulProvider,
+          new ExtAuthzFilter.Provider(),
+          ROUTER_FILTER_PROVIDER);
+
+      // Two branches in LDS AND an RDS override all nest a composite with the SAME filterStateKey
+      // ("inner" + TYPE_URL_EXTENSION_WITH_MATCHER), each with a distinct StatefulFilter child.
+      CompositeFilterConfig ldsComposite = parseComposite(registry, compositeAny(matcherList(
+          headerMatcher("x-b", "1",
+              execute("inner", compositeAnyRunning(executeStatefulChain(STATEFUL_1)))),
+          headerMatcher("x-b", "2",
+              execute("inner", compositeAnyRunning(executeStatefulChain(STATEFUL_2)))))));
+      CompositeFilterConfig rdsOverride = parseCompositeOverride(registry,
+          perRouteAnyRunning(
+              execute("inner", compositeAnyRunning(executeStatefulChain("stateful_3")))));
+      // Foreign composite override applied to an ExtAuthzFilter name must be ignored during
+      // collectAllFilterConfigs (its nested StatefulFilter must NOT be created).
+      CompositeFilterConfig foreignOverride = parseCompositeOverride(registry,
+          perRouteAnyRunning(executeStatefulChain("never_created")));
+      ExtAuthzFilter.ExtAuthzFilterConfig extAuthzCfg =
+          new ExtAuthzFilter.ExtAuthzFilterConfig(null);
+      ExtAuthzFilter.ExtAuthzFilterConfigOverride extAuthzOverride =
+          new ExtAuthzFilter.ExtAuthzFilterConfigOverride();
+
+      resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+          syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+          metricRecorder, nameResolverArgs);
+      resolver.start(mockListener);
+      FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+      Route route = Route.forAction(
+          RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
+          RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
+          ImmutableMap.of("comp", rdsOverride, "authz", extAuthzOverride));
+      VirtualHost vhost1 = VirtualHost.create(
+          "vh-same-key",
+          ImmutableList.of(expectedLdsResourceName),
+          ImmutableList.of(route),
+          ImmutableMap.of("authz", foreignOverride));
+
+      NamedFilterConfig routerCfg =
+          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+      xdsClient.deliverLdsUpdateWithFilters(vhost1, ImmutableList.of(
+          new NamedFilterConfig("comp", ldsComposite),
+          new NamedFilterConfig("authz", extAuthzCfg),
+          routerCfg));
+      createAndDeliverClusterUpdates(xdsClient, cluster1);
+
+      // All 3 distinct transitive children instantiated; foreign override child NOT instantiated.
+      assertThat(statefulProvider.getAllInstances()).hasSize(3);
+      StatefulFilter child1 = statefulProvider.getInstance(0);
+      StatefulFilter child2 = statefulProvider.getInstance(1);
+      StatefulFilter child3 = statefulProvider.getInstance(2);
+      assertThat(child1.isShutdown()).isFalse();
+      assertThat(child2.isShutdown()).isFalse();
+      assertThat(child3.isShutdown()).isFalse();
+
+      // Update LDS to keep only STATEFUL_1 -> child2 and child3 closed post-swap, child1 survives.
+      CompositeFilterConfig ldsKeep1 = parseComposite(registry, compositeAnyRunning(
+          execute("inner", compositeAnyRunning(executeStatefulChain(STATEFUL_1)))));
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig("comp", ldsKeep1), routerCfg));
+      assertThat(statefulProvider.getAllInstances()).hasSize(3);
+      assertThat(child1.isShutdown()).isFalse();
+      assertThat(child2.isShutdown()).isTrue();
+      assertThat(child3.isShutdown()).isTrue();
+
+      // Resolver shutdown closes surviving nested child1.
+      resolver.shutdown();
+      assertThat(child1.isShutdown()).isTrue();
+    }
   }
 }

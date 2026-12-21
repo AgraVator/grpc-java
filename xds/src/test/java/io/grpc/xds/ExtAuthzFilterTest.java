@@ -468,6 +468,7 @@ public class ExtAuthzFilterTest {
     return Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(dummyBootstrapInfo())
         .serverInfo(dummyServerInfo())
+        .filterRegistry(FilterRegistry.getDefaultRegistry())
         .build();
   }
 

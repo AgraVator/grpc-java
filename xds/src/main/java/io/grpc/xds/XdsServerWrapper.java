@@ -579,8 +579,9 @@ final class XdsServerWrapper extends Server {
         for (FilterChain filterChain : filterChains) {
           Map<String, Filter> currentChainFilters =
               activeFilters.getOrDefault(filterChain.name(), Collections.emptyMap());
+          HttpConnectionManager hcm = filterChain.httpConnectionManager();
           StagedFilters staged = stageChainFilters(
-              currentChainFilters, filterChain.httpConnectionManager().httpFilterConfigs());
+              currentChainFilters, hcm.httpFilterConfigs(), getVirtualHosts(hcm));
           newlyCreated.addAll(staged.newlyCreated);
           toClose.addAll(staged.toClose);
           nextActiveFilters.put(filterChain.name(), staged.next);
@@ -592,9 +593,11 @@ final class XdsServerWrapper extends Server {
 
         // Prepare the new selector.
         if (defaultFilterChain != null) {
+          HttpConnectionManager defaultHcm = defaultFilterChain.httpConnectionManager();
           StagedFilters stagedDefault = stageChainFilters(
               activeFiltersDefaultChain,
-              defaultFilterChain.httpConnectionManager().httpFilterConfigs());
+              defaultHcm.httpFilterConfigs(),
+              getVirtualHosts(defaultHcm));
           newlyCreated.addAll(stagedDefault.newlyCreated);
           toClose.addAll(stagedDefault.toClose);
           nextActiveFiltersDefaultChain = stagedDefault.next;
@@ -651,12 +654,27 @@ final class XdsServerWrapper extends Server {
 
     // called in syncContext
     private StagedFilters stageChainFilters(
-        Map<String, Filter> currentChainFilters, @Nullable List<NamedFilterConfig> filterConfigs) {
+        Map<String, Filter> currentChainFilters,
+        @Nullable List<NamedFilterConfig> filterConfigs,
+        @Nullable List<VirtualHost> virtualHosts) {
+      List<NamedFilterConfig> allFilterConfigs = Filter.collectAllFilterConfigs(
+          filterConfigs, virtualHosts, /* isServer= */ true, filterRegistry);
       return Filter.stageFilters(
           currentChainFilters,
-          filterConfigs,
+          allFilterConfigs,
           filterRegistry,
           cfg -> FilterContext.create(cfg.name, new MetricRecorder() {}));
+    }
+
+    @Nullable
+    private ImmutableList<VirtualHost> getVirtualHosts(HttpConnectionManager hcm) {
+      ImmutableList<VirtualHost> vhosts = hcm.virtualHosts();
+      if (vhosts != null) {
+        return vhosts;
+      }
+      RouteDiscoveryState rds =
+          hcm.rdsName() != null ? routeDiscoveryStates.get(hcm.rdsName()) : null;
+      return rds != null ? rds.savedVirtualHosts : null;
     }
 
     // called in syncContext
@@ -894,7 +912,8 @@ final class XdsServerWrapper extends Server {
             Map<String, Filter> currentChainFilters = entry.isDefaultChain
                 ? activeFiltersDefaultChain
                 : activeFilters.getOrDefault(entry.filterChain.name(), Collections.emptyMap());
-            StagedFilters staged = stageChainFilters(currentChainFilters, hcm.httpFilterConfigs());
+            StagedFilters staged = stageChainFilters(
+                currentChainFilters, hcm.httpFilterConfigs(), nextVirtualHosts);
             newlyCreated.addAll(staged.newlyCreated);
             toClose.addAll(staged.toClose);
 

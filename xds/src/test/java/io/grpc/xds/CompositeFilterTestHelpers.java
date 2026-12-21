@@ -52,7 +52,6 @@ import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
-import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import io.grpc.testing.protobuf.SimpleRequest;
 import io.grpc.testing.protobuf.SimpleResponse;
@@ -65,7 +64,6 @@ import io.grpc.xds.client.EnvoyProtoData;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
 import java.util.Collections;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
@@ -468,8 +466,6 @@ final class CompositeFilterTestHelpers {
   /** Backend that counts every call it receives and echoes request messages. */
   static final class EchoService extends SimpleServiceGrpc.SimpleServiceImplBase {
     final AtomicInteger calls = new AtomicInteger();
-    final CountDownLatch bidiStarted = new CountDownLatch(1);
-    final CountDownLatch bidiCancelled = new CountDownLatch(1);
 
     @Override
     public void unaryRpc(SimpleRequest request, StreamObserver<SimpleResponse> responseObserver) {
@@ -487,38 +483,12 @@ final class CompositeFilterTestHelpers {
     }
 
     @Override
-    public StreamObserver<SimpleRequest> clientStreamingRpc(
-        StreamObserver<SimpleResponse> responseObserver) {
-      calls.incrementAndGet();
-      AtomicInteger received = new AtomicInteger();
-      return new StreamObserver<SimpleRequest>() {
-        @Override
-        public void onNext(SimpleRequest value) {
-          received.incrementAndGet();
-        }
-
-        @Override
-        public void onError(Throwable t) {}
-
-        @Override
-        public void onCompleted() {
-          responseObserver.onNext(SimpleResponse.newBuilder()
-              .setResponseMessage("streamed " + received.get()).build());
-          responseObserver.onCompleted();
-        }
-      };
-    }
-
-    @Override
     public StreamObserver<SimpleRequest> bidiStreamingRpc(
         StreamObserver<SimpleResponse> responseObserver) {
       calls.incrementAndGet();
-      ((ServerCallStreamObserver<SimpleResponse>) responseObserver)
-          .setOnCancelHandler(bidiCancelled::countDown);
       return new StreamObserver<SimpleRequest>() {
         @Override
         public void onNext(SimpleRequest value) {
-          bidiStarted.countDown();
           responseObserver.onNext(
               SimpleResponse.newBuilder().setResponseMessage(value.getRequestMessage()).build());
         }

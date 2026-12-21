@@ -4295,4 +4295,222 @@ public class XdsNameResolverTest {
       assertThat(child1.isShutdown()).isTrue();
     }
   }
+
+  @Test
+  public void filterState_preCommitListenerOnResult2Throws_doesNotLeakNewlyCreatedFilters() {
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+    FilterRegistry registry = FilterRegistry.newRegistry().register(
+        statefulProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+    // Update 1: establish live routingConfig on cluster1 with STATEFUL_1.
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), filterStateTestConfigs(STATEFUL_1));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertThat(statefulProvider.getAllInstances()).hasSize(1);
+    StatefulFilter filter1 = statefulProvider.getInstance(0);
+    assertThat(filter1.isShutdown()).isFalse();
+
+    // Pre-commit updateResolutionResult throw at XdsNameResolver.updateRoutes:
+    // Adding cluster2 + STATEFUL_2 calls updateResolutionResult() BEFORE committing activeFilters.
+    // If listener.onResult2() throws, STATEFUL_2 must be rolled back (not permanently leaked).
+    RuntimeException listenerBoom = new RuntimeException("onResult2 boom pre-commit");
+    when(mockListener.onResult2(any())).thenThrow(listenerBoom);
+    Route routeCluster2 = Route.forAction(
+        RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
+        RouteAction.forCluster(cluster2, NO_HASH_POLICIES, null, null, true),
+        NO_FILTER_OVERRIDES);
+    VirtualHost vhostCluster2 = VirtualHost.create(
+        "vhost-c2",
+        ImmutableList.of(expectedLdsResourceName),
+        ImmutableList.of(routeCluster2),
+        NO_FILTER_OVERRIDES);
+    xdsClient.deliverLdsUpdateWithFilters(
+        vhostCluster2, filterStateTestConfigs(STATEFUL_1, STATEFUL_2));
+    AssertionError err = assertThrows(
+        AssertionError.class, () -> createAndDeliverClusterUpdates(xdsClient, cluster2));
+    assertThat(err.getCause()).isSameInstanceAs(listenerBoom);
+    assertThat(statefulProvider.getAllInstances()).hasSize(2);
+    StatefulFilter filter2 = statefulProvider.getInstance(1);
+    // Even after resolver.shutdown(), filter2 would stay unclosed if leaked.
+    resolver.shutdown();
+    assertThat(filter1.isShutdown()).isTrue();
+    assertWithMessage("Newly created filter2 leaked when pre-commit listener.onResult2() threw")
+        .that(filter2.isShutdown()).isTrue();
+  }
+
+  @Test
+  public void filterState_postCommitListenerOnResult2Throws_doesNotLeakRemovedFilters() {
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+    FilterRegistry registry = FilterRegistry.newRegistry().register(
+        statefulProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+    // Update 1: establish live routingConfig on cluster1 with STATEFUL_1.
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), filterStateTestConfigs(STATEFUL_1));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertThat(statefulProvider.getAllInstances()).hasSize(1);
+    StatefulFilter filter1 = statefulProvider.getInstance(0);
+    assertThat(filter1.isShutdown()).isFalse();
+
+    // Post-commit updateResolutionResult throw at XdsNameResolver.updateRoutes:
+    // Removing STATEFUL_1 on the same cluster commits activeFilters (removing filter1) BEFORE
+    // calling updateResolutionResult(). If listener.onResult2() throws, filter1 must still be
+    // closed rather than permanently orphaned from both activeFilters and Filter.closeAll().
+    RuntimeException listenerBoom = new RuntimeException("onResult2 boom post-commit");
+    when(mockListener.onResult2(any())).thenThrow(listenerBoom);
+    AssertionError err = assertThrows(AssertionError.class, () ->
+        xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), filterStateTestConfigs()));
+    assertThat(err.getCause()).isSameInstanceAs(listenerBoom);
+    resolver.shutdown();
+    assertWithMessage("Removed filter1 permanently leaked when post-commit onResult2() threw")
+        .that(filter1.isShutdown()).isTrue();
+  }
+
+  @Test
+  public void compositeFilter_sharedFilterStateKeyBetweenTopLevelAndNested_lifecycle() {
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
+      StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+      FilterRegistry registry = FilterRegistry.newRegistry().register(
+          new CompositeFilter.Provider(),
+          statefulProvider,
+          ROUTER_FILTER_PROVIDER);
+
+      Any statefulAny = Any.newBuilder().setTypeUrl(StatefulFilter.DEFAULT_TYPE_URL).build();
+      CompositeFilterConfig compositeWithShared = parseComposite(registry, compositeAnyRunning(
+          execute(STATEFUL_1, statefulAny)));
+      CompositeFilterConfig compositeSkip = parseComposite(registry, compositeAny(matcherList(
+          headerMatcher("x-k", "1", skip()))));
+      NamedFilterConfig routerCfg =
+          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+      resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+          syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+          metricRecorder, nameResolverArgs);
+      resolver.start(mockListener);
+      FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+      // 1. STATEFUL_1 referenced by BOTH top-level HCM and nested composite child -> 1 instance.
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
+          new NamedFilterConfig("comp", compositeWithShared),
+          routerCfg));
+      createAndDeliverClusterUpdates(xdsClient, cluster1);
+      assertThat(statefulProvider.getAllInstances()).hasSize(1);
+      StatefulFilter shared = statefulProvider.getInstance(0);
+      assertThat(shared.isShutdown()).isFalse();
+
+      // 2. Remove nested reference while keeping top-level -> shared instance MUST stay alive.
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
+          new NamedFilterConfig("comp", compositeSkip),
+          routerCfg));
+      assertThat(statefulProvider.getAllInstances()).hasSize(1);
+      assertThat(shared.isShutdown()).isFalse();
+
+      // 3. Re-add nested reference and remove top-level -> same shared instance MUST stay alive.
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig("comp", compositeWithShared),
+          routerCfg));
+      assertThat(statefulProvider.getAllInstances()).hasSize(1);
+      assertThat(shared.isShutdown()).isFalse();
+
+      // 4. Remove remaining nested reference -> shared instance MUST now be closed.
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig("comp", compositeSkip),
+          routerCfg));
+      assertThat(shared.isShutdown()).isTrue();
+    }
+  }
+
+  @Test
+  public void filterState_cleanUpRoutesListenerThrows_stillClosesActiveFilters() {
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+    FilterRegistry registry = FilterRegistry.newRegistry().register(
+        statefulProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), filterStateTestConfigs(STATEFUL_1));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertThat(statefulProvider.getAllInstances()).hasSize(1);
+    StatefulFilter filter1 = statefulProvider.getInstance(0);
+    assertThat(filter1.isShutdown()).isFalse();
+
+    RuntimeException listenerBoom = new RuntimeException("onResult2 boom on cleanup");
+    when(mockListener.onResult2(any())).thenThrow(listenerBoom);
+    AssertionError err = assertThrows(AssertionError.class,
+        () -> xdsClient.deliverError(Status.UNAVAILABLE.withDescription("xds error")));
+    assertThat(err.getCause()).isSameInstanceAs(listenerBoom);
+    // Filter MUST already be closed by cleanUpRoutesAndCloseFilters(), before resolver.shutdown().
+    assertWithMessage("Active filter leaked when cleanUpRoutes listener.onResult2() threw")
+        .that(filter1.isShutdown()).isTrue();
+  }
+
+  @SuppressWarnings("unchecked")
+  @Test
+  public void filterState_preCommitOnResult2ThrowsOnClusterSwap_leavesClusterRefsConsistent() {
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+    FilterRegistry registry = FilterRegistry.newRegistry().register(
+        statefulProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+    // Update 1: establish live routingConfig on cluster1 with STATEFUL_1.
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), filterStateTestConfigs(STATEFUL_1));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertThat(xdsClient.cdsWatchers.get(cluster1)).hasSize(1);
+
+    // Update 2: swap cluster1 -> cluster2 while pre-commit listener.onResult2() throws.
+    RuntimeException listenerBoom = new RuntimeException("onResult2 boom pre-commit swap");
+    when(mockListener.onResult2(any())).thenThrow(listenerBoom);
+    Route routeCluster2 = Route.forAction(
+        RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
+        RouteAction.forCluster(cluster2, NO_HASH_POLICIES, null, null, true),
+        NO_FILTER_OVERRIDES);
+    VirtualHost vhostCluster2 = VirtualHost.create(
+        "vhost-c2",
+        ImmutableList.of(expectedLdsResourceName),
+        ImmutableList.of(routeCluster2),
+        NO_FILTER_OVERRIDES);
+    xdsClient.deliverLdsUpdateWithFilters(
+        vhostCluster2, filterStateTestConfigs(STATEFUL_1, STATEFUL_2));
+    AssertionError err = assertThrows(
+        AssertionError.class, () -> createAndDeliverClusterUpdates(xdsClient, cluster2));
+    assertThat(err.getCause()).isSameInstanceAs(listenerBoom);
+
+    // Stop throwing, trigger cleanUpRoutes(), then deliver a valid update referencing ONLY
+    // cluster2. If updateRoutes() mutated existingClusters/clusterRefs before throwing,
+    // cluster1 was never decremented by cleanUpRoutes() and remains leaked in clusterRefs
+    // (showing up in the generated service config's childPolicy).
+    reset(mockListener);
+    when(mockListener.onResult2(any())).thenReturn(Status.OK);
+    xdsClient.deliverError(Status.UNAVAILABLE.withDescription("xds error"));
+    reset(mockListener);
+    when(mockListener.onResult2(any())).thenReturn(Status.OK);
+    xdsClient.deliverLdsUpdateWithFilters(
+        vhostCluster2, filterStateTestConfigs(STATEFUL_1, STATEFUL_2));
+    createAndDeliverClusterUpdates(xdsClient, cluster2);
+    verify(mockListener).onResult2(resolutionResultCaptor.capture());
+    assertServiceConfigForLoadBalancingConfig(
+        Collections.singletonList(cluster2),
+        (Map<String, ?>) resolutionResultCaptor.getValue().getServiceConfig().getConfig());
+  }
 }

@@ -899,6 +899,50 @@ public class MatcherTreeTest {
     assertThat(actions).containsExactly("root-empty", "deep-prefix", "fallback");
   }
 
+  @Test
+  public void matcherTree_prefixMap_emptyAndNonEmptyPrefix_withOnNoMatch_keepMatchingBoth() {
+    for (boolean keepMatching : new boolean[] {false, true}) {
+      Matcher proto = Matcher.newBuilder()
+          .setMatcherTree(Matcher.MatcherTree.newBuilder()
+              .setInput(headerInput("key"))
+              .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                  .putMap("", actionOnMatch("empty_prefix", keepMatching))
+                  .putMap("foo", actionOnMatch("foo_prefix", keepMatching))))
+          .setOnNoMatch(actionOnMatch("fallback", keepMatching))
+          .build();
+      UnifiedMatcher<String> matcher = UnifiedMatcher.fromProto(
+          proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ false,
+          TypedExtensionConfig::getName);
+
+      MatchResult<String> absent =
+          matcher.match(MatchContext.newBuilder().setMetadata(new Metadata()).build());
+      MatchResult<String> empty =
+          matcher.match(MatchContext.newBuilder().setMetadata(metadataWith("key", "")).build());
+      MatchResult<String> foobar = matcher.match(
+          MatchContext.newBuilder().setMetadata(metadataWith("key", "foobar")).build());
+      MatchResult<String> baz =
+          matcher.match(MatchContext.newBuilder().setMetadata(metadataWith("key", "baz")).build());
+
+      assertThat(absent.matched).isEqualTo(!keepMatching);
+      assertThat(empty.matched).isEqualTo(!keepMatching);
+      assertThat(foobar.matched).isEqualTo(!keepMatching);
+      assertThat(baz.matched).isEqualTo(!keepMatching);
+
+      if (!keepMatching) {
+        assertThat(absent.actions).containsExactly("fallback").inOrder();
+        assertThat(empty.actions).containsExactly("empty_prefix").inOrder();
+        assertThat(foobar.actions).containsExactly("foo_prefix").inOrder();
+        assertThat(baz.actions).containsExactly("empty_prefix").inOrder();
+      } else {
+        assertThat(absent.actions).containsExactly("fallback").inOrder();
+        assertThat(empty.actions).containsExactly("empty_prefix", "fallback").inOrder();
+        assertThat(foobar.actions)
+            .containsExactly("foo_prefix", "empty_prefix", "fallback").inOrder();
+        assertThat(baz.actions).containsExactly("empty_prefix", "fallback").inOrder();
+      }
+    }
+  }
+
   private static TypedExtensionConfig headerInput(String headerName) {
     return TypedExtensionConfig.newBuilder()
         .setTypedConfig(Any.pack(

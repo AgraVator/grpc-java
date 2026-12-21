@@ -279,7 +279,7 @@ public class UnifiedMatcherValidationTest {
     
     try {
       UnifiedMatcher.fromProto(current);
-      fail("Should have thrown IllegalArgumentException for depth > 16");
+      fail("Should have thrown IllegalArgumentException for depth >= 16");
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat().contains("exceeds limit");
     }
@@ -946,6 +946,62 @@ public class UnifiedMatcherValidationTest {
     IllegalArgumentException e = org.junit.Assert.assertThrows(IllegalArgumentException.class, () ->
         new HeaderMatchInput("X-Custom-Header"));
     assertThat(e).hasMessageThat().contains("Header name must be lowercase");
+  }
+
+  @Test
+  public void recursionLimit_mixedAlternatingNodes_exactBoundary16Pass17Throw() {
+    TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
+        .setName("header_input")
+        .setTypedConfig(Any.pack(
+            HttpRequestHeaderMatchInput.newBuilder().setHeaderName("x-test").build()))
+        .build();
+    Matcher.MatcherList.Predicate predicate = Matcher.MatcherList.Predicate.newBuilder()
+        .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+            .setInput(headerInput)
+            .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher.newBuilder().setExact("v")))
+        .build();
+    Matcher leaf = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(predicate)
+                .setOnMatch(Matcher.OnMatch.newBuilder()
+                    .setAction(TypedExtensionConfig.newBuilder().setName("leaf")))))
+        .build();
+
+    // Alternate matcher_list -> exact_match_map -> prefix_match_map -> on_no_match up to 16 nodes
+    // (depths 0..15) and 17 nodes (depth 16).
+    Matcher current = leaf;
+    for (int i = 0; i < 15; i++) {
+      switch (i % 4) {
+        case 0:
+          current = wrapInMatcherList(predicate, current);
+          break;
+        case 1:
+          current = wrapInExactMatchTree(headerInput, "k" + i, current);
+          break;
+        case 2:
+          current = wrapInPrefixMatchTree(headerInput, "p" + i, current);
+          break;
+        default:
+          current = Matcher.newBuilder()
+              .setMatcherList(Matcher.MatcherList.newBuilder()
+                  .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                      .setPredicate(predicate)
+                      .setOnMatch(Matcher.OnMatch.newBuilder()
+                          .setAction(TypedExtensionConfig.newBuilder().setName("a" + i)))))
+              .setOnNoMatch(Matcher.OnMatch.newBuilder().setMatcher(current))
+              .build();
+          break;
+      }
+    }
+    UnifiedMatcher<String> depth16 =
+        UnifiedMatcher.fromProto(current, false, false, TypedExtensionConfig::getName);
+    assertThat(depth16).isNotNull();
+
+    Matcher depth17 = wrapInPrefixMatchTree(headerInput, "overflow", current);
+    IllegalArgumentException err = assertThrows(IllegalArgumentException.class, () ->
+        UnifiedMatcher.fromProto(depth17, false, false, TypedExtensionConfig::getName));
+    assertThat(err).hasMessageThat().isEqualTo("Matcher tree depth exceeds limit of 16");
   }
 
   @Test

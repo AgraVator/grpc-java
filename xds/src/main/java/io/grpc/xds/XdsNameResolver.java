@@ -679,8 +679,7 @@ final class XdsNameResolver extends NameResolver {
 
       if (!updateOrStatus.hasValue()) {
         lastConfigOrStatus = updateOrStatus;
-        cleanUpRoutes(updateOrStatus.getStatus());
-        closeActiveFilters();
+        cleanUpRoutesAndCloseFilters(updateOrStatus.getStatus());
         return;
       }
 
@@ -690,8 +689,7 @@ final class XdsNameResolver extends NameResolver {
       if (httpConnectionManager == null) {
         logger.log(XdsLogLevel.INFO, "API Listener: httpConnectionManager does not exist.");
         lastConfigOrStatus = updateOrStatus;
-        cleanUpRoutes(updateOrStatus.getStatus());
-        closeActiveFilters();
+        cleanUpRoutesAndCloseFilters(updateOrStatus.getStatus());
         return;
       }
 
@@ -719,6 +717,38 @@ final class XdsNameResolver extends NameResolver {
       Filter.closeAll(toClose);
     }
 
+    // called in syncContext
+    private void cleanUpRoutesAndCloseFilters(Status error) {
+      Throwable cleanupFailure = null;
+      try {
+        cleanUpRoutes(error);
+      } catch (Throwable t) {
+        cleanupFailure = t;
+        throw t;
+      } finally {
+        List<Filter> toClose = new ArrayList<>(activeFilters.values());
+        activeFilters.clear();
+        if (cleanupFailure != null) {
+          Filter.closeAllAddingSuppressed(toClose, cleanupFailure);
+        } else {
+          Filter.closeAll(toClose);
+        }
+      }
+    }
+
+    private void removeAndCloseClusterRef(String cluster, Throwable primary) {
+      ClusterRefState state = clusterRefs.remove(cluster);
+      if (state != null) {
+        try {
+          state.close();
+        } catch (Throwable closeErr) {
+          if (primary != closeErr) {
+            primary.addSuppressed(closeErr);
+          }
+        }
+      }
+    }
+
     private void updateRoutes(
         StatusOr<XdsConfig> updateOrStatus,
         @Nullable VirtualHost virtualHost,
@@ -726,7 +756,9 @@ final class XdsNameResolver extends NameResolver {
         @Nullable List<NamedFilterConfig> filterConfigs,
         StagedFilters staged) {
       XdsConfig xdsConfig = updateOrStatus.getValue();
-      ImmutableList<RouteData> builtRoutes;
+      RoutingConfig nextRoutingConfig;
+      boolean shouldUpdateResult;
+      Set<String> deletedClusters;
 
       // Populate all clusters to which requests can be routed to through the virtual host.
       Set<String> clusters = new HashSet<>();
@@ -734,6 +766,9 @@ final class XdsNameResolver extends NameResolver {
       Map<String, String> clusterNameMap = new HashMap<>();
       // uniqueName -> pluginConfig
       Map<String, RlsPluginConfig> rlsPluginConfigMap = new HashMap<>();
+      List<String> incrementedClusters = new ArrayList<>();
+      List<String> insertedClusters = new ArrayList<>();
+      Map<String, ClusterRefState> replacedRlsClusters = new HashMap<>();
       try {
         List<Route> routes = virtualHost.routes();
         ImmutableList.Builder<RouteData> routesData = ImmutableList.builder();
@@ -792,76 +827,103 @@ final class XdsNameResolver extends NameResolver {
             // Discard route
           }
         }
-        builtRoutes = routesData.build();
+        nextRoutingConfig = new RoutingConfig(xdsConfig, routesData.build());
+
+        // Updates channel's load balancing config whenever the set of selectable clusters changes.
+        shouldUpdateResult = existingClusters == null;
+        Set<String> addedClusters =
+            existingClusters == null ? clusters : Sets.difference(clusters, existingClusters);
+        deletedClusters =
+            existingClusters == null
+                ? Collections.emptySet() : Sets.difference(existingClusters, clusters);
+        for (String cluster : addedClusters) {
+          if (clusterRefs.containsKey(cluster)) {
+            clusterRefs.get(cluster).refCount.incrementAndGet();
+            incrementedClusters.add(cluster);
+          } else {
+            if (clusterNameMap.containsKey(cluster)) {
+              assert cluster.startsWith("cluster:");
+              XdsConfig.Subscription subscription =
+                  xdsDependencyManager.subscribeToCluster(cluster.substring("cluster:".length()));
+              clusterRefs.put(
+                  cluster,
+                  ClusterRefState.forCluster(
+                      new AtomicInteger(1), clusterNameMap.get(cluster), subscription));
+              insertedClusters.add(cluster);
+            } else if (rlsPluginConfigMap.containsKey(cluster)) {
+              clusterRefs.put(
+                  cluster,
+                  ClusterRefState.forRlsPlugin(
+                      new AtomicInteger(1), rlsPluginConfigMap.get(cluster)));
+              insertedClusters.add(cluster);
+            }
+            shouldUpdateResult = true;
+          }
+        }
+        for (String cluster : clusters) {
+          RlsPluginConfig rlsPluginConfig = rlsPluginConfigMap.get(cluster);
+          ClusterRefState currentState = clusterRefs.get(cluster);
+          if (!Objects.equals(rlsPluginConfig, currentState.rlsPluginConfig)) {
+            replacedRlsClusters.put(cluster, currentState);
+            ClusterRefState newClusterRefState =
+                ClusterRefState.forRlsPlugin(currentState.refCount, rlsPluginConfig);
+            clusterRefs.put(cluster, newClusterRefState);
+            shouldUpdateResult = true;
+          }
+        }
+        // Update service config to include newly added clusters.
+        if (shouldUpdateResult && routingConfig != null) {
+          updateResolutionResult(xdsConfig);
+          shouldUpdateResult = false;
+        } else {
+          // Need to update at least once
+          shouldUpdateResult = true;
+        }
       } catch (Throwable t) {
+        for (Map.Entry<String, ClusterRefState> entry : replacedRlsClusters.entrySet()) {
+          clusterRefs.put(entry.getKey(), entry.getValue());
+        }
+        for (String cluster : incrementedClusters) {
+          if (clusterRefs.get(cluster).refCount.decrementAndGet() == 0) {
+            removeAndCloseClusterRef(cluster, t);
+          }
+        }
+        for (String cluster : insertedClusters) {
+          removeAndCloseClusterRef(cluster, t);
+        }
         Filter.closeAllAddingSuppressed(staged.newlyCreated, t);
         throw t;
       }
 
-      lastConfigOrStatus = updateOrStatus;
-      // Updates channel's load balancing config whenever the set of selectable clusters changes.
-      boolean shouldUpdateResult = existingClusters == null;
-      Set<String> addedClusters =
-          existingClusters == null ? clusters : Sets.difference(clusters, existingClusters);
-      Set<String> deletedClusters =
-          existingClusters == null
-              ? Collections.emptySet() : Sets.difference(existingClusters, clusters);
-      existingClusters = clusters;
-      for (String cluster : addedClusters) {
-        if (clusterRefs.containsKey(cluster)) {
-          clusterRefs.get(cluster).refCount.incrementAndGet();
-        } else {
-          if (clusterNameMap.containsKey(cluster)) {
-            assert cluster.startsWith("cluster:");
-            XdsConfig.Subscription subscription =
-                xdsDependencyManager.subscribeToCluster(cluster.substring("cluster:".length()));
-            clusterRefs.put(
-                cluster,
-                ClusterRefState.forCluster(
-                    new AtomicInteger(1), clusterNameMap.get(cluster), subscription));
-          }
-          if (rlsPluginConfigMap.containsKey(cluster)) {
-            clusterRefs.put(
-                cluster,
-                ClusterRefState.forRlsPlugin(
-                    new AtomicInteger(1), rlsPluginConfigMap.get(cluster)));
-          }
-          shouldUpdateResult = true;
-        }
-      }
-      for (String cluster : clusters) {
-        RlsPluginConfig rlsPluginConfig = rlsPluginConfigMap.get(cluster);
-        if (!Objects.equals(rlsPluginConfig, clusterRefs.get(cluster).rlsPluginConfig)) {
-          ClusterRefState newClusterRefState =
-              ClusterRefState.forRlsPlugin(clusterRefs.get(cluster).refCount, rlsPluginConfig);
-          clusterRefs.put(cluster, newClusterRefState);
-          shouldUpdateResult = true;
-        }
-      }
-      // Update service config to include newly added clusters.
-      if (shouldUpdateResult && routingConfig != null) {
-        updateResolutionResult(xdsConfig);
-        shouldUpdateResult = false;
-      } else {
-        // Need to update at least once
-        shouldUpdateResult = true;
-      }
       // Make newly added clusters selectable by config selector and deleted clusters no longer
       // selectable.
-      routingConfig = new RoutingConfig(xdsConfig, builtRoutes);
+      lastConfigOrStatus = updateOrStatus;
+      existingClusters = clusters;
+      routingConfig = nextRoutingConfig;
       activeFilters.clear();
       activeFilters.putAll(staged.next);
-      for (String cluster : deletedClusters) {
-        int count = clusterRefs.get(cluster).refCount.decrementAndGet();
-        if (count == 0) {
-          clusterRefs.remove(cluster).close();
-          shouldUpdateResult = true;
+      Throwable postCommitFailure = null;
+      try {
+        for (String cluster : deletedClusters) {
+          int count = clusterRefs.get(cluster).refCount.decrementAndGet();
+          if (count == 0) {
+            clusterRefs.remove(cluster).close();
+            shouldUpdateResult = true;
+          }
+        }
+        if (shouldUpdateResult) {
+          updateResolutionResult(xdsConfig);
+        }
+      } catch (Throwable t) {
+        postCommitFailure = t;
+        throw t;
+      } finally {
+        if (postCommitFailure != null) {
+          Filter.closeAllAddingSuppressed(staged.toClose, postCommitFailure);
+        } else {
+          Filter.closeAll(staged.toClose);
         }
       }
-      if (shouldUpdateResult) {
-        updateResolutionResult(xdsConfig);
-      }
-      Filter.closeAll(staged.toClose);
     }
 
     private ClientInterceptor createFilters(

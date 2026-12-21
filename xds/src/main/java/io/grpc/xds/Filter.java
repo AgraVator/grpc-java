@@ -23,6 +23,7 @@ import static com.google.common.base.Preconditions.checkState;
 
 import com.github.udpa.udpa.type.v1.TypedStruct;
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
@@ -454,6 +455,7 @@ interface Filter extends Closeable {
       this.activeFilters = checkNotNull(activeFilters, "activeFilters");
     }
 
+    @VisibleForTesting
     static ClientBuildContext forTesting(ScheduledExecutorService scheduler) {
       return new ClientBuildContext(scheduler, Collections.emptyMap());
     }

@@ -103,6 +103,7 @@ import io.grpc.xds.CompositeFilterTestHelpers.EchoService;
 import io.grpc.xds.CompositeFilterTestHelpers.PropertyScope;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
@@ -113,6 +114,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -375,6 +377,9 @@ public class CompositeFilterEnd2EndTest {
         .build();
     controlPlane.setRdsConfig(CLIENT_RDS, routeConfig(updatedRoute));
     awaitStatus(() -> unaryStatus(channel, headers(ROUTE, "live")), Status.Code.OK, null);
+    int callsBeforeAlt = backend.calls.get();
+    assertThat(unaryStatus(channel, headers(ROUTE, "alt"))).isEqualTo(Status.OK);
+    assertThat(backend.calls.get() - callsBeforeAlt).isEqualTo(1);
 
     // Clean teardown.
     channel.shutdownNow();
@@ -403,35 +408,54 @@ public class CompositeFilterEnd2EndTest {
   }
 
   @Test
-  public void client_flagOff_optionalSkipped_andRequiredNacked() throws Exception {
-    for (String flagVal : Arrays.asList(null, "false")) {
-      try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, flagVal)) {
-        // Optional composite is skipped -> RPC succeeds.
-        pushClientConfig(routeConfig(catchAllRoute()),
-            compositeHttpFilter(
-                matcherList(headerMatcher(ROUTE, "x",
-                    execute("f", faultAbort(Status.Code.ABORTED)))),
-                /* isOptional= */ true));
-        ManagedChannel optionalChannel = xdsChannel();
-        int before = backend.calls.get();
-        assertWithMessage("flag=%s optional", flagVal)
-            .that(unaryStatus(optionalChannel, headers(ROUTE, "x"))).isEqualTo(Status.OK);
-        assertThat(backend.calls.get() - before).isEqualTo(1);
-        optionalChannel.shutdownNow();
-        assertThat(optionalChannel.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+  public void client_flagUnset_optionalCompositeIsSkipped() throws Exception {
+    assertClientFlagOffOptionalSkipped(null);
+  }
 
-        // Required composite NACKs -> RPC fails UNAVAILABLE.
-        pushClientConfig(routeConfig(catchAllRoute()),
-            compositeHttpFilter(
-                matcherList(headerMatcher(ROUTE, "x", skip())),
-                /* isOptional= */ false));
-        ManagedChannel requiredChannel = xdsChannel();
-        Status status = unaryStatus(requiredChannel, headers(ROUTE, "x"));
-        assertWithMessage("flag=%s required: %s", flagVal, status)
-            .that(status.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
-        requiredChannel.shutdownNow();
-        assertThat(requiredChannel.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
-      }
+  @Test
+  public void client_flagFalse_optionalCompositeIsSkipped() throws Exception {
+    assertClientFlagOffOptionalSkipped("false");
+  }
+
+  @Test
+  public void client_flagUnset_requiredCompositeIsNacked() throws Exception {
+    assertClientFlagOffRequiredNacked(null);
+  }
+
+  @Test
+  public void client_flagFalse_requiredCompositeIsNacked() throws Exception {
+    assertClientFlagOffRequiredNacked("false");
+  }
+
+  private void assertClientFlagOffOptionalSkipped(@Nullable String flagVal) throws Exception {
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, flagVal)) {
+      pushClientConfig(routeConfig(catchAllRoute()),
+          compositeHttpFilter(
+              matcherList(headerMatcher(ROUTE, "x",
+                  execute("f", faultAbort(Status.Code.ABORTED)))),
+              /* isOptional= */ true));
+      ManagedChannel optionalChannel = xdsChannel();
+      int before = backend.calls.get();
+      assertWithMessage("flag=%s optional", flagVal)
+          .that(unaryStatus(optionalChannel, headers(ROUTE, "x"))).isEqualTo(Status.OK);
+      assertThat(backend.calls.get() - before).isEqualTo(1);
+    }
+  }
+
+  private void assertClientFlagOffRequiredNacked(@Nullable String flagVal) throws Exception {
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, flagVal)) {
+      pushClientConfig(routeConfig(catchAllRoute()),
+          compositeHttpFilter(
+              matcherList(headerMatcher(ROUTE, "x", skip())),
+              /* isOptional= */ false));
+      ManagedChannel requiredChannel = xdsChannel();
+      Status status = unaryStatus(requiredChannel, headers(ROUTE, "x"));
+      assertWithMessage("flag=%s required: %s", flagVal, status)
+          .that(status.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      assertWithMessage("flag=%s required description", flagVal)
+          .that(status.getDescription()).contains("HttpFilter [" + COMPOSITE + "]");
+      assertWithMessage("flag=%s required description", flagVal)
+          .that(status.getDescription()).contains("is required but unsupported for client");
     }
   }
 
@@ -517,6 +541,27 @@ public class CompositeFilterEnd2EndTest {
     assertThat(bidiStatus(ClientInterceptors.intercept(
         channel, MetadataUtils.newAttachHeadersInterceptor(headers(ROUTE, "skip")))))
         .isEqualTo(Status.OK);
+
+    // Concurrent server RPCs hitting distinct branches simultaneously.
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+    try {
+      CountDownLatch go = new CountDownLatch(1);
+      List<Future<Status>> futures = Arrays.asList(
+          pool.submit(awaiting(go, () -> unaryStatus(channel, headers(ROUTE, "skip")))),
+          pool.submit(awaiting(go, () -> unaryStatus(channel, headers(ROUTE, "deny")))),
+          pool.submit(awaiting(go, () -> unaryStatus(channel, headers(ROUTE, "wrong-side-fault")))),
+          pool.submit(awaiting(go, () -> unaryStatus(channel, new Metadata()))));
+      go.countDown();
+      assertThat(futures.get(0).get(10, TimeUnit.SECONDS)).isEqualTo(Status.OK);
+      assertThat(futures.get(1).get(10, TimeUnit.SECONDS).getCode())
+          .isEqualTo(Status.Code.PERMISSION_DENIED);
+      assertThat(futures.get(2).get(10, TimeUnit.SECONDS).getCode())
+          .isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(futures.get(3).get(10, TimeUnit.SECONDS).getCode())
+          .isEqualTo(Status.Code.UNAVAILABLE);
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   @Test
@@ -623,46 +668,151 @@ public class CompositeFilterEnd2EndTest {
   }
 
   @Test
-  public void server_flagOff_optionalSkipped_andRequiredNotServing() throws Exception {
-    for (String flagVal : Arrays.asList(null, "false")) {
-      try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, flagVal)) {
-        // Optional composite is skipped -> server serves and RPC returns OK.
-        EchoService service = new EchoService();
-        Server optionalServer = startXdsServer(
-            service,
-            serverRouteConfig(serverCatchAllRoute()),
-            compositeHttpFilter(
-                matcherList(headerMatcher(ROUTE, "x", execute("deny", denyAllRbac()))),
-                /* isOptional= */ true));
-        ManagedChannel channel = directChannel(optionalServer);
-        assertWithMessage("flag=%s server optional", flagVal)
-            .that(unaryStatus(channel, headers(ROUTE, "x"))).isEqualTo(Status.OK);
-        channel.shutdownNow();
-        optionalServer.shutdownNow();
-        assertThat(optionalServer.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+  public void concurrentRpcs_duringLiveLdsAndRdsFilterSwaps_clientAndServer() throws Exception {
+    // 1. Client side: concurrent RPCs across 4 threads while repeatedly swapping LDS and RDS
+    //    between skip (OK) and faultAbort (ABORTED).
+    pushClientConfig(routeConfig(catchAllRoute()),
+        compositeHttpFilter(matcherList(headerMatcher(ROUTE, "go", skip())), false));
+    ManagedChannel clientChannel = xdsChannel();
+    assertThat(unaryStatus(clientChannel, headers(ROUTE, "go"))).isEqualTo(Status.OK);
 
-        // Required composite with flag OFF triggers onNotServing.
-        SettableFuture<Void> serving = SettableFuture.create();
-        SettableFuture<Throwable> notServing = SettableFuture.create();
-        Server requiredServer = buildXdsServer(
-            new EchoService(),
-            serverListener(serverRouteConfig(serverCatchAllRoute()),
-                compositeHttpFilter(matcherList(headerMatcher(ROUTE, "x", skip())), false)),
-            serving, notServing);
-        ExecutorService starter = Executors.newSingleThreadExecutor();
-        try {
-          Future<Server> start = starter.submit(requiredServer::start);
-          Throwable cause = notServing.get(10, TimeUnit.SECONDS);
-          assertWithMessage("flag=%s server required notServing", flagVal).that(cause).isNotNull();
-          assertThat(serving.isDone()).isFalse();
-          requiredServer.shutdownNow();
-          assertThat(requiredServer.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
-          ExecutionException startFailure =
-              assertThrows(ExecutionException.class, () -> start.get(5, TimeUnit.SECONDS));
-          assertThat(startFailure).hasCauseThat().isInstanceOf(IOException.class);
-        } finally {
-          starter.shutdownNow();
+    AtomicBoolean stopClient = new AtomicBoolean(false);
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+    try {
+      List<Future<?>> clientWorkers = new ArrayList<>();
+      for (int i = 0; i < 4; i++) {
+        clientWorkers.add(pool.submit(() -> {
+          while (!stopClient.get()) {
+            Status s = unaryStatus(clientChannel, headers(ROUTE, "go"));
+            assertWithMessage("Unexpected client status during live swap: %s", s)
+                .that(s.getCode()).isAnyOf(Status.Code.OK, Status.Code.ABORTED);
+          }
+          return null;
+        }));
+      }
+      for (int i = 0; i < 8; i++) {
+        if (i % 2 == 0) {
+          Route abortRoute = catchAllRoute().toBuilder()
+              .putTypedPerFilterConfig(COMPOSITE, perRouteAny(matcherList(
+                  headerMatcher(ROUTE, "go", execute("f" + i, faultAbort(Status.Code.ABORTED))))))
+              .build();
+          controlPlane.setRdsConfig(CLIENT_RDS, routeConfig(abortRoute));
+        } else {
+          pushClientConfig(routeConfig(catchAllRoute()),
+              compositeHttpFilter(matcherList(headerMatcher(ROUTE, "go", skip())), false));
         }
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(15));
+      }
+      stopClient.set(true);
+      for (Future<?> f : clientWorkers) {
+        f.get(10, TimeUnit.SECONDS);
+      }
+      awaitStatus(() -> unaryStatus(clientChannel, headers(ROUTE, "go")), Status.Code.OK, null);
+
+      // 2. Server side: concurrent RPCs across 4 threads while swapping RDS composite overrides
+      //    between skip (OK) and denyAllRbac (PERMISSION_DENIED).
+      EchoService serverSvc = new EchoService();
+      Server server = startXdsServer(
+          serverSvc,
+          serverRouteConfig(serverCatchAllRoute()),
+          compositeHttpFilter(matcherList(headerMatcher(ROUTE, "go", skip())), false));
+      ManagedChannel serverChannel = directChannel(server);
+      assertThat(unaryStatus(serverChannel, headers(ROUTE, "go"))).isEqualTo(Status.OK);
+
+      AtomicBoolean stopServer = new AtomicBoolean(false);
+      List<Future<?>> serverWorkers = new ArrayList<>();
+      for (int i = 0; i < 4; i++) {
+        serverWorkers.add(pool.submit(() -> {
+          while (!stopServer.get()) {
+            Status s = unaryStatus(serverChannel, headers(ROUTE, "go"));
+            assertWithMessage("Unexpected server status during live swap: %s", s)
+                .that(s.getCode()).isAnyOf(Status.Code.OK, Status.Code.PERMISSION_DENIED);
+          }
+          return null;
+        }));
+      }
+      for (int i = 0; i < 8; i++) {
+        Route r = serverCatchAllRoute().toBuilder()
+            .putTypedPerFilterConfig(COMPOSITE, i % 2 == 0
+                ? perRouteAny(matcherList(
+                    headerMatcher(ROUTE, "go", execute("r" + i, denyAllRbac()))))
+                : perRouteAnyRunning(skip()))
+            .build();
+        controlPlane.setRdsConfig(SERVER_RDS, serverRouteConfig(r));
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(15));
+      }
+      stopServer.set(true);
+      for (Future<?> f : serverWorkers) {
+        f.get(10, TimeUnit.SECONDS);
+      }
+      awaitStatus(() -> unaryStatus(serverChannel, headers(ROUTE, "go")), Status.Code.OK, null);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  public void server_flagUnset_optionalCompositeIsSkipped() throws Exception {
+    assertServerFlagOffOptionalSkipped(null);
+  }
+
+  @Test
+  public void server_flagFalse_optionalCompositeIsSkipped() throws Exception {
+    assertServerFlagOffOptionalSkipped("false");
+  }
+
+  @Test
+  public void server_flagUnset_requiredCompositeIsNotServing() throws Exception {
+    assertServerFlagOffRequiredNotServing(null);
+  }
+
+  @Test
+  public void server_flagFalse_requiredCompositeIsNotServing() throws Exception {
+    assertServerFlagOffRequiredNotServing("false");
+  }
+
+  private void assertServerFlagOffOptionalSkipped(@Nullable String flagVal) throws Exception {
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, flagVal)) {
+      EchoService service = new EchoService();
+      Server optionalServer = startXdsServer(
+          service,
+          serverRouteConfig(serverCatchAllRoute()),
+          compositeHttpFilter(
+              matcherList(headerMatcher(ROUTE, "x", execute("deny", denyAllRbac()))),
+              /* isOptional= */ true));
+      ManagedChannel channel = directChannel(optionalServer);
+      assertWithMessage("flag=%s server optional", flagVal)
+          .that(unaryStatus(channel, headers(ROUTE, "x"))).isEqualTo(Status.OK);
+      assertThat(service.calls.get()).isEqualTo(1);
+    }
+  }
+
+  private void assertServerFlagOffRequiredNotServing(@Nullable String flagVal) throws Exception {
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, flagVal)) {
+      SettableFuture<Void> serving = SettableFuture.create();
+      SettableFuture<Throwable> notServing = SettableFuture.create();
+      Server requiredServer = buildXdsServer(
+          new EchoService(),
+          serverListener(serverRouteConfig(serverCatchAllRoute()),
+              compositeHttpFilter(matcherList(headerMatcher(ROUTE, "x", skip())), false)),
+          serving, notServing);
+      ExecutorService starter = Executors.newSingleThreadExecutor();
+      try {
+        Future<Server> start = starter.submit(requiredServer::start);
+        Throwable cause = notServing.get(10, TimeUnit.SECONDS);
+        assertWithMessage("flag=%s server required notServing", flagVal).that(cause).isNotNull();
+        assertWithMessage("flag=%s server required cause message", flagVal)
+            .that(cause.getMessage()).contains("HttpFilter [" + COMPOSITE + "]");
+        assertWithMessage("flag=%s server required cause message", flagVal)
+            .that(cause.getMessage()).contains("is required but unsupported for server");
+        assertThat(serving.isDone()).isFalse();
+        requiredServer.shutdownNow();
+        assertThat(requiredServer.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        ExecutionException startFailure =
+            assertThrows(ExecutionException.class, () -> start.get(5, TimeUnit.SECONDS));
+        assertThat(startFailure).hasCauseThat().isInstanceOf(IOException.class);
+      } finally {
+        starter.shutdownNow();
       }
     }
   }

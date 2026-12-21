@@ -56,6 +56,8 @@ import static org.junit.Assert.assertThrows;
 
 import com.github.udpa.udpa.type.v1.TypedStruct;
 import com.github.xds.type.matcher.v3.Matcher;
+import com.github.xds.type.matcher.v3.RegexMatcher;
+import com.github.xds.type.matcher.v3.StringMatcher;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.SettableFuture;
@@ -128,6 +130,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -605,6 +608,18 @@ public class CompositeFilterTest {
     Any badFault = Any.pack(HTTPFault.newBuilder()
         .setAbort(FaultAbort.getDefaultInstance()).build());
     Any routerAny = Any.pack(Router.getDefaultInstance());
+    Matcher invalidSafeRegexMatcher = matcherList(
+        Matcher.MatcherList.FieldMatcher.newBuilder()
+            .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
+                .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+                    .setInput(headerMatcher("x-re", "v", skip())
+                        .getPredicate().getSinglePredicate().getInput())
+                    .setValueMatch(StringMatcher.newBuilder()
+                        .setSafeRegex(RegexMatcher.newBuilder()
+                            .setGoogleRe2(RegexMatcher.GoogleRE2.getDefaultInstance())
+                            .setRegex("[unclosed")))))
+            .setOnMatch(skip())
+            .build());
 
     // {label, rawMessage, isOverride, context, expectedErrorSubstring}
     Object[][] cases = new Object[][] {
@@ -616,6 +631,12 @@ public class CompositeFilterTest {
             Any.pack(StringValue.of("bad")), false, ctx, "Expected ExtensionWithMatcher"},
         {"wrong Any type override",
             Any.pack(StringValue.of("bad")), true, ctx, "Expected ExtensionWithMatcherPerRoute"},
+        {"swapped ExtensionWithMatcherPerRoute passed to parseFilterConfig",
+            perRouteAnyRunning(skip()), false, ctx, "Expected ExtensionWithMatcher"},
+        {"swapped ExtensionWithMatcher passed to parseFilterConfigOverride",
+            compositeAnyRunning(skip()), true, ctx, "Expected ExtensionWithMatcherPerRoute"},
+        {"invalid safe_regex PatternSyntaxException converted to ConfigOrError",
+            compositeAny(invalidSafeRegexMatcher), false, ctx, "Failed to create matcher:"},
         {"corrupt ExtensionWithMatcher bytes",
             Any.newBuilder().setTypeUrl(TYPE_URL_EXT_WITH_MATCHER).setValue(corruptBytes).build(),
             false, ctx, "Invalid proto:"},
@@ -1140,7 +1161,9 @@ public class CompositeFilterTest {
     ClientBuildContext ctx =
         new ClientBuildContext(fakeClock.getScheduledExecutorService(), active);
     try {
-      CompositeFilter.INSTANCE.buildClientInterceptor(base, override, ctx);
+      ClientInterceptor interceptor =
+          CompositeFilter.INSTANCE.buildClientInterceptor(base, override, ctx);
+      assertThat(interceptor).isNotNull();
       assertThat(ctx.requiresRequestPayloadAccess()).isEqualTo(expectedReq);
       assertThat(ctx.requiresResponsePayloadAccess()).isEqualTo(expectedResp);
     } finally {
@@ -1234,7 +1257,7 @@ public class CompositeFilterTest {
   }
 
   // -----------------------------------------------------------------------------------------------
-  // MatcherTree on_no_match fallthrough & streaming RPCs with null child passthrough
+  // MatcherTree on_no_match fallthrough & streaming RPCs
   // -----------------------------------------------------------------------------------------------
 
   @Test
@@ -1645,6 +1668,502 @@ public class CompositeFilterTest {
     assertThat(readyHandlerRan.get()).isTrue();
   }
 
+  @Test
+  public void compositeClientCall_cancelBeforeStart_thenStartThrowsIllegalStateException()
+      throws Exception {
+    FilterRegistry reg = defaultRegistryWithStateful();
+    EchoService service = new EchoService();
+    String serverName = InProcessServerBuilder.generateName();
+    cleanup.register(InProcessServerBuilder.forName(serverName)
+        .directExecutor()
+        .addService(service)
+        .build()
+        .start());
+    ManagedChannel channel = cleanup.register(
+        InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    CompositeFilterConfig cfg = parseComposite(reg, compositeAny(matcherList(
+        headerMatcher("x-ok", "yes", skip()))));
+    ClientBuildContext cCtx =
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
+    ClientInterceptor interceptor;
+    try {
+      interceptor = CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null, cCtx);
+    } finally {
+      cCtx.invalidate();
+    }
+
+    ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
+        SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, channel);
+    call.cancel("cancelled before start", null);
+
+    // Per ClientCall.start() contract, calling start() after cancel() must throw
+    // IllegalStateException and must NOT dispatch an RPC to the backend.
+    assertThrows(IllegalStateException.class, () -> call.start(
+        new ClientCall.Listener<SimpleResponse>() {}, headers("x-ok", "yes")));
+    assertThat(service.calls.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void compositeClientCall_concurrentCancelDuringStart_cancelsOrPreventsRealCall()
+      throws Exception {
+    EchoService service = new EchoService();
+    String serverName = InProcessServerBuilder.generateName();
+    cleanup.register(InProcessServerBuilder.forName(serverName)
+        .directExecutor()
+        .addService(service)
+        .build()
+        .start());
+    ManagedChannel channel = cleanup.register(
+        InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    CountDownLatch enteredMatcher = new CountDownLatch(1);
+    CountDownLatch cancelIssued = new CountDownLatch(1);
+    UnifiedMatcher<FilterDelegate> realSkipMatcher = UnifiedMatcher.fromProto(
+        matcherFallingThroughTo(skip()), false, false, actionCfg -> FilterDelegate.SKIP);
+    UnifiedMatcher<FilterDelegate> pausingMatcher = new UnifiedMatcher<FilterDelegate>() {
+      @Override
+      public MatchResult<FilterDelegate> match(MatchContext context) {
+        enteredMatcher.countDown();
+        try {
+          assertThat(cancelIssued.await(5, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new RuntimeException(e);
+        }
+        return realSkipMatcher.match(context);
+      }
+
+      @Override
+      public void forEachAction(Consumer<FilterDelegate> actionConsumer) {
+        actionConsumer.accept(FilterDelegate.SKIP);
+      }
+    };
+
+    CompositeFilterConfig cfg = new CompositeFilterConfig(
+        pausingMatcher, Matcher.getDefaultInstance());
+    ClientBuildContext cCtx =
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
+    ClientInterceptor interceptor;
+    try {
+      interceptor = CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null, cCtx);
+    } finally {
+      cCtx.invalidate();
+    }
+
+    ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
+        SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, channel);
+    SettableFuture<Status> closedStatus = SettableFuture.create();
+    Thread canceller = new Thread(() -> {
+      try {
+        if (enteredMatcher.await(5, TimeUnit.SECONDS)) {
+          call.cancel("concurrent cancel during start", null);
+          cancelIssued.countDown();
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    canceller.start();
+    try {
+      call.start(new ClientCall.Listener<SimpleResponse>() {
+        @Override
+        public void onClose(Status status, Metadata trailers) {
+          closedStatus.set(status);
+        }
+      }, new Metadata());
+    } finally {
+      canceller.join(5000);
+    }
+
+    // If start() proceeded despite concurrent cancel(), sending a request would complete OK on the
+    // backend — an orphaned active RPC whose cancellation was silently lost.
+    call.request(1);
+    call.sendMessage(SimpleRequest.getDefaultInstance());
+    call.halfClose();
+    Status finalStatus = closedStatus.get(5, TimeUnit.SECONDS);
+    assertThat(finalStatus.getCode()).isEqualTo(Status.Code.CANCELLED);
+  }
+
+  @Test
+  public void nestedCompositeWithUnsetMatcher_passthroughAndZeroNpe_clientAndServer()
+      throws Exception {
+    FilterRegistry reg = defaultRegistryWithStateful();
+    EchoService service = new EchoService();
+    String serverName = InProcessServerBuilder.generateName();
+
+    Any unsetInnerComposite = Any.pack(ExtensionWithMatcher.newBuilder()
+        .setExtensionConfig(TypedExtensionConfig.newBuilder()
+            .setName("composite")
+            .setTypedConfig(Any.pack(Composite.getDefaultInstance())))
+        .build());
+    CompositeFilterConfig outerCfg = parseComposite(reg, compositeAnyRunning(
+        execute("inner-unset", unsetInnerComposite)));
+
+    // Client side.
+    List<NamedFilterConfig> clientAll = Filter.collectAllFilterConfigs(
+        ImmutableList.of(new NamedFilterConfig("outer", outerCfg)), null, false, reg);
+    Map<String, Filter> clientActive = stageFilters(reg, clientAll);
+    ClientBuildContext cCtx =
+        new ClientBuildContext(fakeClock.getScheduledExecutorService(), clientActive);
+    ClientInterceptor clientInterceptor;
+    try {
+      clientInterceptor = CompositeFilter.INSTANCE.buildClientInterceptor(outerCfg, null, cCtx);
+    } finally {
+      cCtx.invalidate();
+    }
+
+    // Server side.
+    List<NamedFilterConfig> serverAll = Filter.collectAllFilterConfigs(
+        ImmutableList.of(new NamedFilterConfig("outer", outerCfg)), null, true, reg);
+    Map<String, Filter> serverActive = stageFilters(reg, serverAll);
+    ServerBuildContext sCtx = new ServerBuildContext(serverActive);
+    ServerInterceptor serverInterceptor;
+    try {
+      serverInterceptor = CompositeFilter.INSTANCE.buildServerInterceptor(outerCfg, null, sCtx);
+    } finally {
+      sCtx.invalidate();
+    }
+
+    cleanup.register(InProcessServerBuilder.forName(serverName)
+        .directExecutor()
+        .addService(ServerInterceptors.intercept(service, serverInterceptor))
+        .build()
+        .start());
+    ManagedChannel channel = cleanup.register(
+        InProcessChannelBuilder.forName(serverName).directExecutor().build());
+    Channel intercepted = ClientInterceptors.intercept(channel, clientInterceptor);
+
+    assertThat(unaryStatus(intercepted, new Metadata()).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(service.calls.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void innerCompositeSkipFilter_skipsOnlyInnerComposite_outerSiblingStillExecutes()
+      throws Exception {
+    FilterRegistry reg = defaultRegistryWithStateful();
+    EchoService service = new EchoService();
+    String serverName = InProcessServerBuilder.generateName();
+
+    // Inner composite matches x-skip=yes -> SkipFilter.
+    Any innerComposite = compositeAny(matcherList(headerMatcher("x-skip", "yes", skip())));
+
+    // Client: outer composite executes filter_chain [innerComposite -> SkipFilter, faultAbort].
+    // SkipFilter must skip ONLY innerComposite; sibling faultAbort MUST still execute!
+    CompositeFilterConfig clientOuter = parseComposite(reg, compositeAnyRunning(
+        executeChain(
+            child("inner", innerComposite),
+            child("sibling-fault", faultAbort(Status.Code.ABORTED)))));
+    List<NamedFilterConfig> clientAll = Filter.collectAllFilterConfigs(
+        ImmutableList.of(new NamedFilterConfig("outer", clientOuter)), null, false, reg);
+    Map<String, Filter> clientActive = stageFilters(reg, clientAll);
+    ClientBuildContext cCtx =
+        new ClientBuildContext(fakeClock.getScheduledExecutorService(), clientActive);
+    ClientInterceptor clientInterceptor;
+    try {
+      clientInterceptor =
+          CompositeFilter.INSTANCE.buildClientInterceptor(clientOuter, null, cCtx);
+    } finally {
+      cCtx.invalidate();
+    }
+
+    // Server: outer composite executes filter_chain [innerComposite -> SkipFilter, denyAllRbac].
+    // SkipFilter must skip ONLY innerComposite; sibling denyAllRbac MUST still execute!
+    CompositeFilterConfig serverOuter = parseComposite(reg, compositeAnyRunning(
+        executeChain(
+            child("inner", innerComposite),
+            child("sibling-rbac", denyAllRbac()))));
+    List<NamedFilterConfig> serverAll = Filter.collectAllFilterConfigs(
+        ImmutableList.of(new NamedFilterConfig("outer", serverOuter)), null, true, reg);
+    Map<String, Filter> serverActive = stageFilters(reg, serverAll);
+    ServerBuildContext sCtx = new ServerBuildContext(serverActive);
+    ServerInterceptor serverInterceptor;
+    try {
+      serverInterceptor =
+          CompositeFilter.INSTANCE.buildServerInterceptor(serverOuter, null, sCtx);
+    } finally {
+      sCtx.invalidate();
+    }
+
+    cleanup.register(InProcessServerBuilder.forName(serverName)
+        .directExecutor()
+        .addService(ServerInterceptors.intercept(service, serverInterceptor))
+        .build()
+        .start());
+    ManagedChannel channel = cleanup.register(
+        InProcessChannelBuilder.forName(serverName).directExecutor().build());
+
+    // Client test: outer composite -> inner skips -> sibling fault aborts with ABORTED.
+    Channel clientIntercepted = ClientInterceptors.intercept(channel, clientInterceptor);
+    assertThat(unaryStatus(clientIntercepted, headers("x-skip", "yes")).getCode())
+        .isEqualTo(Status.Code.ABORTED);
+    assertThat(service.calls.get()).isEqualTo(0);
+
+    // Server test (bypassing client fault): outer composite -> inner skips -> sibling RBAC denies.
+    assertThat(unaryStatus(channel, headers("x-skip", "yes")).getCode())
+        .isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(service.calls.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void rawMessageClientInterceptor_nestedExtProc_passesThroughUnaryAndBidiOnOtherBranches()
+      throws Exception {
+    try (PropertyScope extProcFlag = withSystemProperty(EXT_PROC_FLAG, "true")) {
+      StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+      FilterRegistry reg = FilterRegistry.newRegistry().register(
+          new CompositeFilter.Provider(),
+          stubbedChannelExtProcProvider(),
+          statefulProvider,
+          new FaultFilter.Provider(),
+          new RouterFilter.Provider());
+
+      Any extProcBoth = extProcConfig(ProcessingMode.newBuilder()
+          .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+          .setResponseBodyMode(ProcessingMode.BodySendMode.GRPC)
+          .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND)
+          .build());
+      CompositeFilterConfig cfg = parseComposite(reg, compositeAny(matcherList(
+          headerMatcher("x-branch", "skip", skip()),
+          headerMatcher("x-branch", "sampled-zero", executeSampled("ep-zero", 0, extProcBoth)),
+          headerMatcher("x-branch", "stateful",
+              execute("sf", Any.newBuilder().setTypeUrl(StatefulFilter.DEFAULT_TYPE_URL).build())),
+          headerMatcher("x-branch", "ext-proc", execute("ep", extProcBoth)))));
+
+      List<NamedFilterConfig> all = Filter.collectAllFilterConfigs(
+          ImmutableList.of(new NamedFilterConfig("comp", cfg)), null, false, reg);
+      Map<String, Filter> active = stageFilters(reg, all);
+      ClientBuildContext cCtx =
+          new ClientBuildContext(fakeClock.getScheduledExecutorService(), active);
+      ClientInterceptor compositeInterceptor;
+      boolean reqPayload;
+      boolean respPayload;
+      try {
+        compositeInterceptor = CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null, cCtx);
+        reqPayload = cCtx.requiresRequestPayloadAccess();
+        respPayload = cCtx.requiresResponsePayloadAccess();
+      } finally {
+        cCtx.invalidate();
+      }
+      assertThat(reqPayload).isTrue();
+      assertThat(respPayload).isTrue();
+
+      ClientInterceptor chain = Filter.combineClientInterceptors(ImmutableList.of(
+          new XdsNameResolver.RawMessageClientInterceptor(reqPayload, respPayload),
+          compositeInterceptor));
+
+      EchoService service = new EchoService();
+      String serverName = InProcessServerBuilder.generateName();
+      cleanup.register(InProcessServerBuilder.forName(serverName)
+          .directExecutor()
+          .addService(service)
+          .build()
+          .start());
+      ManagedChannel channel = cleanup.register(
+          InProcessChannelBuilder.forName(serverName).directExecutor().build());
+      Channel intercepted = ClientInterceptors.intercept(channel, chain);
+
+      // 1. Unary RPC on SkipFilter, sample_percent=0, and non-ext_proc StatefulFilter branches.
+      for (String branch : Arrays.asList("skip", "sampled-zero", "stateful")) {
+        SimpleResponse resp = SimpleServiceGrpc.newBlockingStub(intercepted)
+            .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(
+                headers("x-branch", branch)))
+            .unaryRpc(SimpleRequest.newBuilder().setRequestMessage("hello-" + branch).build());
+        assertThat(resp.getResponseMessage()).isEqualTo("ok");
+      }
+
+      // 2. Unmatched branch fails cleanly with UNAVAILABLE (no ClassCastException).
+      Status unmatchedStatus = unaryStatus(intercepted, headers("x-branch", "unmatched"));
+      assertThat(unmatchedStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(unmatchedStatus.getDescription()).contains("no match");
+
+      // 3. Bidi streaming RPC on SkipFilter, sample_percent=0, and StatefulFilter branches.
+      for (String branch : Arrays.asList("skip", "sampled-zero", "stateful")) {
+        List<String> received = new ArrayList<>();
+        SettableFuture<Status> done = SettableFuture.create();
+        StreamObserver<SimpleRequest> reqObserver = SimpleServiceGrpc.newStub(intercepted)
+            .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(
+                headers("x-branch", branch)))
+            .bidiStreamingRpc(new StreamObserver<SimpleResponse>() {
+              @Override
+              public void onNext(SimpleResponse value) {
+                received.add(value.getResponseMessage());
+              }
+
+              @Override
+              public void onError(Throwable t) {
+                done.set(Status.fromThrowable(t));
+              }
+
+              @Override
+              public void onCompleted() {
+                done.set(Status.OK);
+              }
+            });
+        reqObserver.onNext(SimpleRequest.newBuilder().setRequestMessage("m1-" + branch).build());
+        reqObserver.onNext(SimpleRequest.newBuilder().setRequestMessage("m2-" + branch).build());
+        reqObserver.onCompleted();
+        assertThat(done.get(5, TimeUnit.SECONDS)).isEqualTo(Status.OK);
+        assertThat(received).containsExactly("m1-" + branch, "m2-" + branch).inOrder();
+      }
+    }
+  }
+
+  @Test
+  public void multipleCompositeFiltersInSameChain_orderIndependentOverridesAndPayloadFlags()
+      throws Exception {
+    try (PropertyScope extProcFlag = withSystemProperty(EXT_PROC_FLAG, "true")) {
+      List<String> executionOrder = new ArrayList<>();
+      String tagType = "type.googleapis.com/grpc.test.TaggingFilter";
+      Filter.Provider taggingProvider = new Filter.Provider() {
+        @Override
+        public String[] typeUrls() {
+          return new String[] {tagType};
+        }
+
+        @Override
+        public boolean isClientFilter() {
+          return true;
+        }
+
+        @Override
+        public boolean isServerFilter() {
+          return true;
+        }
+
+        @Override
+        public Filter newInstance(FilterContext context) {
+          final String filterName = context.filterName();
+          return new Filter() {
+            @Override
+            public ClientInterceptor buildClientInterceptor(
+                FilterConfig cfg, @Nullable FilterConfig override, ClientBuildContext ctx) {
+              return new ClientInterceptor() {
+                @Override
+                public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                    MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+                  executionOrder.add("client:" + filterName);
+                  return next.newCall(method, callOptions);
+                }
+              };
+            }
+
+            @Override
+            public ServerInterceptor buildServerInterceptor(
+                FilterConfig cfg, @Nullable FilterConfig override, ServerBuildContext ctx) {
+              return new ServerInterceptor() {
+                @Override
+                public <ReqT, RespT> io.grpc.ServerCall.Listener<ReqT> interceptCall(
+                    io.grpc.ServerCall<ReqT, RespT> call,
+                    Metadata headers,
+                    io.grpc.ServerCallHandler<ReqT, RespT> next) {
+                  executionOrder.add("server:" + filterName);
+                  return next.startCall(call, headers);
+                }
+              };
+            }
+          };
+        }
+
+        @Override
+        public ConfigOrError<FilterConfig> parseFilterConfig(
+            Message rawProtoMessage, FilterConfigParseContext context) {
+          return ConfigOrError.fromConfig(() -> tagType);
+        }
+
+        @Override
+        public ConfigOrError<FilterConfig> parseFilterConfigOverride(
+            Message rawProtoMessage, FilterConfigParseContext context) {
+          return ConfigOrError.fromConfig(() -> tagType);
+        }
+      };
+
+      FilterRegistry reg = FilterRegistry.newRegistry().register(
+          new CompositeFilter.Provider(),
+          taggingProvider,
+          stubbedChannelExtProcProvider(),
+          new RouterFilter.Provider());
+
+      Any tagAny = Any.newBuilder().setTypeUrl(tagType).build();
+      Any extProcReqOnly = extProcConfig(ProcessingMode.newBuilder()
+          .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+          .setResponseBodyMode(ProcessingMode.BodySendMode.NONE)
+          .build());
+
+      CompositeFilterConfig comp1 = parseComposite(reg, compositeAny(matcherList(
+          headerMatcher("x-run", "tag", execute("first", tagAny)),
+          headerMatcher("x-run", "ep", execute("ep", extProcReqOnly)))));
+      CompositeFilterConfig comp2 = parseComposite(reg, compositeAnyRunning(
+          execute("second", tagAny)));
+      // Override targeting ONLY comp1 by name.
+      CompositeFilterConfig comp1Override = parseCompositeOverride(reg, perRouteAnyRunning(
+          execute("first-override", tagAny)));
+
+      List<NamedFilterConfig> hcm = ImmutableList.of(
+          new NamedFilterConfig("comp1", comp1),
+          new NamedFilterConfig("comp2", comp2));
+      VirtualHost vhost = VirtualHost.create(
+          "vh",
+          ImmutableList.of("*"),
+          ImmutableList.of(Route.forNonForwardingAction(
+              RouteMatch.withPathExactOnly("/svc/m"), ImmutableMap.of("comp1", comp1Override))),
+          ImmutableMap.of());
+
+      // Client build: comp1 (no override) requires req payload; comp2 does not.
+      Map<String, Filter> active = stageFilters(reg,
+          Filter.collectAllFilterConfigs(hcm, ImmutableList.of(vhost), false, reg));
+      ClientBuildContext ctx1 =
+          new ClientBuildContext(fakeClock.getScheduledExecutorService(), active);
+      ClientBuildContext ctx2 =
+          new ClientBuildContext(fakeClock.getScheduledExecutorService(), active);
+      ClientInterceptor c1;
+      ClientInterceptor c2;
+      try {
+        c1 = CompositeFilter.INSTANCE.buildClientInterceptor(comp1, null, ctx1);
+        c2 = CompositeFilter.INSTANCE.buildClientInterceptor(comp2, null, ctx2);
+        assertThat(ctx1.requiresRequestPayloadAccess()).isTrue();
+        assertThat(ctx1.requiresResponsePayloadAccess()).isFalse();
+        assertThat(ctx2.requiresRequestPayloadAccess()).isFalse();
+        assertThat(ctx2.requiresResponsePayloadAccess()).isFalse();
+      } finally {
+        ctx1.invalidate();
+        ctx2.invalidate();
+      }
+
+      // Server build: comp1 gets override ("first-override"), comp2 keeps top-level ("second").
+      Map<String, Filter> serverActive = stageFilters(reg,
+          Filter.collectAllFilterConfigs(hcm, ImmutableList.of(vhost), true, reg));
+      ServerBuildContext sCtx1 = new ServerBuildContext(serverActive);
+      ServerBuildContext sCtx2 = new ServerBuildContext(serverActive);
+      ServerInterceptor s1;
+      ServerInterceptor s2;
+      try {
+        s1 = CompositeFilter.INSTANCE.buildServerInterceptor(comp1, comp1Override, sCtx1);
+        s2 = CompositeFilter.INSTANCE.buildServerInterceptor(comp2, null, sCtx2);
+      } finally {
+        sCtx1.invalidate();
+        sCtx2.invalidate();
+      }
+
+      EchoService service = new EchoService();
+      String serverName = InProcessServerBuilder.generateName();
+      cleanup.register(InProcessServerBuilder.forName(serverName)
+          .directExecutor()
+          .addService(ServerInterceptors.intercept(service,
+              Filter.combineServerInterceptors(ImmutableList.of(s1, s2))))
+          .build()
+          .start());
+      ManagedChannel channel = cleanup.register(
+          InProcessChannelBuilder.forName(serverName).directExecutor().build());
+      Channel intercepted = ClientInterceptors.intercept(channel,
+          Filter.combineClientInterceptors(ImmutableList.of(c1, c2)));
+
+      assertThat(unaryStatus(intercepted, headers("x-run", "tag")).getCode())
+          .isEqualTo(Status.Code.OK);
+      assertThat(executionOrder).containsExactly(
+          "client:first", "client:second", "server:first-override", "server:second").inOrder();
+    }
+  }
+
   // -----------------------------------------------------------------------------------------------
   // Helpers & minimal stub providers for edge-case testing
   // -----------------------------------------------------------------------------------------------
@@ -1766,6 +2285,410 @@ public class CompositeFilterTest {
         Message rawProtoMessage, FilterConfigParseContext context) {
       throw new AssertionError("Disabled provider must never parse override");
     }
+  }
+
+  @Test
+  public void compositeClientCall_reentrantCancelInListenerCallbacks_flushedAfterStartReturns() {
+    UnifiedMatcher<FilterDelegate> skipMatcher = UnifiedMatcher.fromProto(
+        matcherFallingThroughTo(skip()), false, false, actionCfg -> FilterDelegate.SKIP);
+    CompositeFilterConfig cfg =
+        new CompositeFilterConfig(skipMatcher, Matcher.getDefaultInstance());
+    ClientBuildContext cCtx =
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
+    ClientInterceptor interceptor;
+    try {
+      interceptor = CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null, cCtx);
+    } finally {
+      cCtx.invalidate();
+    }
+
+    for (boolean inOnHeaders : Arrays.asList(true, false)) {
+      AtomicBoolean insideStart = new AtomicBoolean();
+      AtomicBoolean cancelledBeforeStartReturned = new AtomicBoolean();
+      AtomicReference<String> observedMsg = new AtomicReference<>();
+      AtomicReference<Throwable> observedCause = new AtomicReference<>();
+      AtomicInteger cancelCount = new AtomicInteger();
+      Throwable firstCause = new RuntimeException("first-cause");
+      Throwable secondCause = new RuntimeException("second-cause");
+
+      Channel fakeChannel = new Channel() {
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
+            MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions callOptions) {
+          return new ClientCall<ReqT, RespT>() {
+            @Override
+            public void start(Listener<RespT> responseListener, Metadata headers) {
+              insideStart.set(true);
+              try {
+                if (inOnHeaders) {
+                  responseListener.onHeaders(new Metadata());
+                } else {
+                  responseListener.onClose(Status.OK, new Metadata());
+                }
+              } finally {
+                insideStart.set(false);
+              }
+            }
+
+            @Override
+            public void request(int numMessages) {}
+
+            @Override
+            public void cancel(@Nullable String message, @Nullable Throwable cause) {
+              if (insideStart.get()) {
+                cancelledBeforeStartReturned.set(true);
+              }
+              cancelCount.incrementAndGet();
+              observedMsg.set(message);
+              observedCause.set(cause);
+            }
+
+            @Override
+            public void halfClose() {}
+
+            @Override
+            public void sendMessage(ReqT message) {}
+          };
+        }
+
+        @Override
+        public String authority() {
+          return "example.com";
+        }
+      };
+
+      ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
+          SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, fakeChannel);
+      call.start(new ClientCall.Listener<SimpleResponse>() {
+        @Override
+        public void onHeaders(Metadata headers) {
+          if (inOnHeaders) {
+            call.cancel("first-reentrant", firstCause);
+            call.cancel("second-reentrant", secondCause);
+          }
+        }
+
+        @Override
+        public void onClose(Status status, Metadata trailers) {
+          if (!inOnHeaders) {
+            call.cancel("first-reentrant", firstCause);
+            call.cancel("second-reentrant", secondCause);
+          }
+        }
+      }, new Metadata());
+
+      assertWithMessage("inOnHeaders=%s", inOnHeaders)
+          .that(cancelledBeforeStartReturned.get()).isFalse();
+      assertWithMessage("inOnHeaders=%s", inOnHeaders).that(cancelCount.get()).isEqualTo(1);
+      assertWithMessage("inOnHeaders=%s", inOnHeaders)
+          .that(observedMsg.get()).isEqualTo("first-reentrant");
+      assertWithMessage("inOnHeaders=%s", inOnHeaders)
+          .that(observedCause.get()).isSameInstanceAs(firstCause);
+    }
+  }
+
+  @Test
+  public void compositeClientCall_concurrentCancelWindow1bAndWindow2_defersAndPreservesFirst()
+      throws Exception {
+    UnifiedMatcher<FilterDelegate> skipMatcher = UnifiedMatcher.fromProto(
+        matcherFallingThroughTo(skip()), false, false, actionCfg -> FilterDelegate.SKIP);
+    CompositeFilterConfig cfg =
+        new CompositeFilterConfig(skipMatcher, Matcher.getDefaultInstance());
+    ClientBuildContext cCtx =
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
+    ClientInterceptor interceptor;
+    try {
+      interceptor = CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null, cCtx);
+    } finally {
+      cCtx.invalidate();
+    }
+
+    // Window 1b: cancel during next.newCall(...) before realCall.start() is called.
+    {
+      CountDownLatch enteredNewCall = new CountDownLatch(1);
+      CountDownLatch cancelDone = new CountDownLatch(1);
+      AtomicBoolean realStartCalled = new AtomicBoolean();
+      AtomicReference<String> cancelMsg = new AtomicReference<>();
+      AtomicReference<Throwable> cancelCause = new AtomicReference<>();
+      AtomicReference<Status> closedStatus = new AtomicReference<>();
+      Throwable firstCause = new RuntimeException("w1b-first");
+      Throwable secondCause = new RuntimeException("w1b-second");
+
+      Channel window1bChannel = new Channel() {
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
+            MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions callOptions) {
+          enteredNewCall.countDown();
+          try {
+            assertThat(cancelDone.await(5, TimeUnit.SECONDS)).isTrue();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+          }
+          return new ClientCall<ReqT, RespT>() {
+            @Override
+            public void start(Listener<RespT> responseListener, Metadata headers) {
+              realStartCalled.set(true);
+            }
+
+            @Override
+            public void request(int numMessages) {}
+
+            @Override
+            public void cancel(@Nullable String message, @Nullable Throwable cause) {
+              cancelMsg.set(message);
+              cancelCause.set(cause);
+            }
+
+            @Override
+            public void halfClose() {}
+
+            @Override
+            public void sendMessage(ReqT message) {}
+          };
+        }
+
+        @Override
+        public String authority() {
+          return "example.com";
+        }
+      };
+
+      ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
+          SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, window1bChannel);
+      Thread canceller = new Thread(() -> {
+        try {
+          if (enteredNewCall.await(5, TimeUnit.SECONDS)) {
+            call.cancel("w1b-first-msg", firstCause);
+            call.cancel("w1b-second-msg", secondCause);
+            cancelDone.countDown();
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      canceller.start();
+      try {
+        call.start(new ClientCall.Listener<SimpleResponse>() {
+          @Override
+          public void onClose(Status status, Metadata trailers) {
+            closedStatus.set(status);
+          }
+        }, new Metadata());
+      } finally {
+        canceller.join(5000);
+      }
+
+      assertThat(realStartCalled.get()).isFalse();
+      assertThat(cancelMsg.get()).isEqualTo("w1b-first-msg");
+      assertThat(cancelCause.get()).isSameInstanceAs(firstCause);
+      assertThat(closedStatus.get().getCode()).isEqualTo(Status.Code.CANCELLED);
+      assertThat(closedStatus.get().getDescription()).isEqualTo("w1b-first-msg");
+      assertThat(closedStatus.get().getCause()).isSameInstanceAs(firstCause);
+    }
+
+    // Window 2: cancel while blocked inside realCall.start(...) — must NOT call realCall.cancel()
+    // before realCall.start() returns, and MUST flush immediately after with first msg/cause.
+    {
+      CountDownLatch enteredStart = new CountDownLatch(1);
+      CountDownLatch cancelDone = new CountDownLatch(1);
+      AtomicBoolean insideStart = new AtomicBoolean();
+      AtomicBoolean cancelledDuringStart = new AtomicBoolean();
+      AtomicReference<String> cancelMsg = new AtomicReference<>();
+      AtomicReference<Throwable> cancelCause = new AtomicReference<>();
+      AtomicInteger cancelCount = new AtomicInteger();
+      Throwable firstCause = new RuntimeException("w2-first");
+      Throwable secondCause = new RuntimeException("w2-second");
+
+      Channel window2Channel = new Channel() {
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
+            MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions callOptions) {
+          return new ClientCall<ReqT, RespT>() {
+            @Override
+            public void start(Listener<RespT> responseListener, Metadata headers) {
+              insideStart.set(true);
+              enteredStart.countDown();
+              try {
+                assertThat(cancelDone.await(5, TimeUnit.SECONDS)).isTrue();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+              } finally {
+                insideStart.set(false);
+              }
+            }
+
+            @Override
+            public void request(int numMessages) {}
+
+            @Override
+            public void cancel(@Nullable String message, @Nullable Throwable cause) {
+              if (insideStart.get()) {
+                cancelledDuringStart.set(true);
+              }
+              cancelCount.incrementAndGet();
+              cancelMsg.set(message);
+              cancelCause.set(cause);
+            }
+
+            @Override
+            public void halfClose() {}
+
+            @Override
+            public void sendMessage(ReqT message) {}
+          };
+        }
+
+        @Override
+        public String authority() {
+          return "example.com";
+        }
+      };
+
+      ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
+          SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, window2Channel);
+      Thread canceller = new Thread(() -> {
+        try {
+          if (enteredStart.await(5, TimeUnit.SECONDS)) {
+            call.cancel("w2-first-msg", firstCause);
+            call.cancel("w2-second-msg", secondCause);
+            cancelDone.countDown();
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      canceller.start();
+      try {
+        call.start(new ClientCall.Listener<SimpleResponse>() {}, new Metadata());
+      } finally {
+        canceller.join(5000);
+      }
+
+      assertThat(cancelledDuringStart.get()).isFalse();
+      assertThat(cancelCount.get()).isEqualTo(1);
+      assertThat(cancelMsg.get()).isEqualTo("w2-first-msg");
+      assertThat(cancelCause.get()).isSameInstanceAs(firstCause);
+    }
+  }
+
+  @Test
+  public void compositeClientCall_interceptCallOrStartThrows_subsequentCancelSafe() {
+    UnifiedMatcher<FilterDelegate> skipMatcher = UnifiedMatcher.fromProto(
+        matcherFallingThroughTo(skip()), false, false, actionCfg -> FilterDelegate.SKIP);
+    CompositeFilterConfig cfg =
+        new CompositeFilterConfig(skipMatcher, Matcher.getDefaultInstance());
+    ClientBuildContext cCtx =
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
+    ClientInterceptor interceptor;
+    try {
+      interceptor = CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null, cCtx);
+    } finally {
+      cCtx.invalidate();
+    }
+
+    // 1. next.newCall throws -> subsequent cancel() is a safe no-op.
+    RuntimeException newCallBoom = new RuntimeException("newCall boom");
+    Channel throwingNewCall = new Channel() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
+          MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions callOptions) {
+        throw newCallBoom;
+      }
+
+      @Override
+      public String authority() {
+        return "example.com";
+      }
+    };
+    ClientCall<SimpleRequest, SimpleResponse> call1 = interceptor.interceptCall(
+        SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, throwingNewCall);
+    RuntimeException caught1 = assertThrows(RuntimeException.class,
+        () -> call1.start(new ClientCall.Listener<SimpleResponse>() {}, new Metadata()));
+    assertThat(caught1).isSameInstanceAs(newCallBoom);
+    call1.cancel("after newCall boom", null);
+
+    // 2. realCall.start throws -> subsequent cancel() forwards to realCall.cancel().
+    RuntimeException startBoom = new RuntimeException("start boom");
+    AtomicReference<String> forwardedCancel = new AtomicReference<>();
+    Channel throwingStart = new Channel() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
+          MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions callOptions) {
+        return new ClientCall<ReqT, RespT>() {
+          @Override
+          public void start(Listener<RespT> responseListener, Metadata headers) {
+            throw startBoom;
+          }
+
+          @Override
+          public void request(int numMessages) {}
+
+          @Override
+          public void cancel(@Nullable String message, @Nullable Throwable cause) {
+            forwardedCancel.set(message);
+          }
+
+          @Override
+          public void halfClose() {}
+
+          @Override
+          public void sendMessage(ReqT message) {}
+        };
+      }
+
+      @Override
+      public String authority() {
+        return "example.com";
+      }
+    };
+    ClientCall<SimpleRequest, SimpleResponse> call2 = interceptor.interceptCall(
+        SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, throwingStart);
+    RuntimeException caught2 = assertThrows(RuntimeException.class,
+        () -> call2.start(new ClientCall.Listener<SimpleResponse>() {}, new Metadata()));
+    assertThat(caught2).isSameInstanceAs(startBoom);
+    call2.cancel("after start boom", null);
+    assertThat(forwardedCancel.get()).isEqualTo("after start boom");
+
+    // 3. Duplicate cancel() before start() still rejects start() with IllegalStateException.
+    ClientCall<SimpleRequest, SimpleResponse> call3 = interceptor.interceptCall(
+        SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT, throwingStart);
+    call3.cancel("first", null);
+    call3.cancel("second", null);
+    assertThrows(IllegalStateException.class,
+        () -> call3.start(new ClientCall.Listener<SimpleResponse>() {}, new Metadata()));
+  }
+
+  @Test
+  public void executeFilterAction_emptyFilterChainIgnoresInvalidTypedConfig_andEmptyChildName() {
+    FilterRegistry reg = defaultRegistryWithStateful();
+    Any invalidTypedConfig = Any.pack(StringValue.of("not-a-filter"));
+    ExecuteFilterAction emptyChainOverInvalidTyped = ExecuteFilterAction.newBuilder()
+        .setTypedConfig(child("ignored-invalid", invalidTypedConfig))
+        .setFilterChain(FilterChainConfiguration.getDefaultInstance())
+        .build();
+    CompositeFilterConfig passthrough =
+        parseComposite(reg, compositeAnyRunning(executeAction(emptyChainOverInvalidTyped)));
+    assertThat(passthrough.directNestedFilterConfigs(false)).isEmpty();
+    assertThat(passthrough.directNestedFilterConfigs(true)).isEmpty();
+
+    // Empty child name "" parses cleanly and falls back to typeUrl in error messages.
+    Any rbac = denyAllRbac();
+    CompositeFilterConfig emptyNameCfg =
+        parseComposite(reg, compositeAnyRunning(execute("", rbac)));
+    assertThat(emptyNameCfg.directNestedFilterConfigs(false)).isEmpty();
+    assertThat(emptyNameCfg.directNestedFilterConfigs(true)).hasSize(1);
+    assertThat(emptyNameCfg.directNestedFilterConfigs(true).get(0).name).isEmpty();
+    assertThat(emptyNameCfg.directNestedFilterConfigs(true).get(0).filterStateKey())
+        .isEqualTo("_" + RbacFilter.TYPE_URL);
+
+    Any badFault = Any.pack(HTTPFault.newBuilder()
+        .setAbort(FaultAbort.getDefaultInstance()).build());
+    ConfigOrError<CompositeFilterConfig> err = new CompositeFilter.Provider()
+        .parseFilterConfig(compositeAnyRunning(execute("", badFault)), parseContext(reg));
+    assertThat(err.errorDetail).contains("Failed to parse child filter [" + FaultFilter.TYPE_URL
+        + "]:");
   }
 
   private static final class NullPayloadChildProvider implements Filter.Provider {

@@ -549,10 +549,12 @@ final class CompositeFilter implements Filter {
   }
 
   /**
-   * Relies on the {@link ClientCall} contract: calls are not thread-safe except {@code request()},
-   * and {@code start()} completes before other methods are invoked. The delegate is published
-   * before it is started, so whatever the listener sends from inside {@code start()} already
-   * reaches it.
+   * Relies on the {@link ClientCall} contract: calls are not thread-safe except {@code request()}
+   * and {@code cancel()}, and {@code start()} completes before other stream methods are invoked.
+   * The delegate is published before it is started, so re-entrant calls from the listener inside
+   * {@code start()} already reach it. Tiny state transitions are guarded by {@code this}; the
+   * monitor is never held across matcher evaluation, delegate creation/start/cancel, or listener
+   * callbacks.
    */
   private static final class CompositeClientCall<ReqT, RespT>
       extends ForwardingClientCall<ReqT, RespT> {
@@ -561,8 +563,16 @@ final class CompositeFilter implements Filter {
     private final Channel next;
     private final UnifiedMatcher<FilterDelegate> matcher;
     private final Map<FilterDelegate, StatusOr<ClientInterceptor>> interceptorsMap;
-    // Null until start().
+    // Null until start() publishes a delegate. Volatile so steady-state delegate() is lock-free.
     private volatile ClientCall<ReqT, RespT> delegate;
+    // Guarded by this.
+    private boolean started;
+    private boolean delegateStarted;
+    private boolean cancelled;
+    @Nullable
+    private String cancelMessage;
+    @Nullable
+    private Throwable cancelCause;
 
     CompositeClientCall(MethodDescriptor<ReqT, RespT> method, CallOptions callOptions,
         Channel next, UnifiedMatcher<FilterDelegate> matcher,
@@ -611,17 +621,28 @@ final class CompositeFilter implements Filter {
 
     @Override
     public void cancel(@Nullable String message, @Nullable Throwable cause) {
-      // Unlike the other methods, cancel() may come before start(). There is then nothing to
-      // cancel, and no method may follow it.
-      ClientCall<ReqT, RespT> call = delegate;
-      if (call != null) {
-        call.cancel(message, cause);
+      ClientCall<ReqT, RespT> callToCancel;
+      synchronized (this) {
+        if (!delegateStarted) {
+          if (!cancelled) {
+            cancelled = true;
+            cancelMessage = message;
+            cancelCause = cause;
+          }
+          return;
+        }
+        callToCancel = delegate;
       }
+      callToCancel.cancel(message, cause);
     }
 
     @Override
     public void start(Listener<RespT> responseListener, Metadata headers) {
-      Preconditions.checkState(delegate == null, "Already started");
+      synchronized (this) {
+        Preconditions.checkState(!started, "Already started");
+        Preconditions.checkState(!cancelled, "Call was cancelled");
+        started = true;
+      }
 
       // Per gRFC A106 (grpc/proposal#520 L785), client match host is the channel authority,
       // matching xDS virtual-host routing and ExternalProcessorClientInterceptor.java:698.
@@ -631,17 +652,83 @@ final class CompositeFilter implements Filter {
         failCall(responseListener, selected.getStatus());
         return;
       }
+
+      Status cancelledStatus = null;
+      synchronized (this) {
+        if (cancelled) {
+          delegate = noopCall();
+          delegateStarted = true;
+          cancelledStatus = statusFromCancel(cancelMessage, cancelCause);
+        }
+      }
+      if (cancelledStatus != null) {
+        responseListener.onClose(cancelledStatus, new Metadata());
+        return;
+      }
+
       ClientInterceptor interceptor = selected.getValue();
       ClientCall<ReqT, RespT> realCall = interceptor == null
           ? next.newCall(method, callOptions)
           : interceptor.interceptCall(method, callOptions, next);
-      delegate = realCall;
-      realCall.start(responseListener, headers);
+
+      boolean cancelledBeforeStart = false;
+      String pendingCancelMessage = null;
+      Throwable pendingCancelCause = null;
+      synchronized (this) {
+        if (cancelled) {
+          delegate = noopCall();
+          delegateStarted = true;
+          cancelledBeforeStart = true;
+          pendingCancelMessage = cancelMessage;
+          pendingCancelCause = cancelCause;
+        } else {
+          delegate = realCall;
+        }
+      }
+      if (cancelledBeforeStart) {
+        realCall.cancel(pendingCancelMessage, pendingCancelCause);
+        responseListener.onClose(
+            statusFromCancel(pendingCancelMessage, pendingCancelCause), new Metadata());
+        return;
+      }
+
+      boolean startSucceeded = false;
+      try {
+        realCall.start(responseListener, headers);
+        startSucceeded = true;
+      } finally {
+        boolean flushCancel = false;
+        synchronized (this) {
+          delegateStarted = true;
+          if (startSucceeded && cancelled) {
+            flushCancel = true;
+            pendingCancelMessage = cancelMessage;
+            pendingCancelCause = cancelCause;
+          }
+        }
+        if (flushCancel) {
+          realCall.cancel(pendingCancelMessage, pendingCancelCause);
+        }
+      }
     }
 
     private void failCall(Listener<RespT> responseListener, Status status) {
-      delegate = noopCall();
+      synchronized (this) {
+        delegate = noopCall();
+        delegateStarted = true;
+      }
       responseListener.onClose(status, new Metadata());
+    }
+
+    private static Status statusFromCancel(@Nullable String message, @Nullable Throwable cause) {
+      Status status = Status.CANCELLED;
+      if (message != null) {
+        status = status.withDescription(message);
+      }
+      if (cause != null) {
+        status = status.withCause(cause);
+      }
+      return status;
     }
 
     @Override

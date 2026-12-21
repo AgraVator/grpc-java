@@ -35,7 +35,6 @@ import io.grpc.Channel;
 import io.grpc.ChannelConfigurator;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
-import io.grpc.ClientInterceptors;
 import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
 import io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener;
 import io.grpc.InternalConfigSelector;
@@ -52,6 +51,7 @@ import io.grpc.SynchronizationContext;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.internal.ObjectPool;
 import io.grpc.xds.ClusterSpecifierPlugin.PluginConfig;
+import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
@@ -534,7 +534,7 @@ final class XdsNameResolver extends NameResolver {
       return
           Result.newBuilder()
               .setConfig(config)
-              .setInterceptor(combineInterceptors(
+              .setInterceptor(Filter.combineClientInterceptors(
                   ImmutableList.of(new ClusterSelectionInterceptor(), filters)))
               .build();
     }
@@ -607,31 +607,6 @@ final class XdsNameResolver extends NameResolver {
       }
       return hash == null ? random.nextLong() : hash;
     }
-  }
-
-  static final class PassthroughClientInterceptor implements ClientInterceptor {
-    @Override
-    public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
-        MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
-      return next.newCall(method, callOptions);
-    }
-  }
-
-  private static ClientInterceptor combineInterceptors(final List<ClientInterceptor> interceptors) {
-    if (interceptors.size() == 0) {
-      return new PassthroughClientInterceptor();
-    }
-    if (interceptors.size() == 1) {
-      return interceptors.get(0);
-    }
-    return new ClientInterceptor() {
-      @Override
-      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
-          MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
-        next = ClientInterceptors.interceptForward(next, interceptors);
-        return next.newCall(method, callOptions);
-      }
-    };
   }
 
   @Nullable
@@ -891,7 +866,7 @@ final class XdsNameResolver extends NameResolver {
         @Nullable ClusterWeight weightedCluster,
         Map<String, Filter> stagedFilters) {
       if (filterConfigs == null) {
-        return new PassthroughClientInterceptor();
+        return Filter.NOOP_CLIENT_INTERCEPTOR;
       }
 
       boolean anyFilterRequiresRequestPayload = false;
@@ -909,17 +884,17 @@ final class XdsNameResolver extends NameResolver {
 
         Filter filter = stagedFilters.get(filterKey);
         checkNotNull(filter, "stagedFilters.get(%s)", filterKey);
-        ClientInterceptor interceptor =
-            filter.buildClientInterceptor(config, overrideConfig, scheduler);
-
-        if (interceptor != null) {
-          filterInterceptors.add(interceptor);
-          if (filter.requiresRequestPayloadAccess(config, overrideConfig)) {
-            anyFilterRequiresRequestPayload = true;
+        ClientBuildContext buildContext = new ClientBuildContext(scheduler, stagedFilters);
+        ClientInterceptor interceptor;
+        try {
+          interceptor = filter.buildClientInterceptor(config, overrideConfig, buildContext);
+          if (interceptor != null) {
+            filterInterceptors.add(interceptor);
+            anyFilterRequiresRequestPayload |= buildContext.requiresRequestPayloadAccess();
+            anyFilterRequiresResponsePayload |= buildContext.requiresResponsePayloadAccess();
           }
-          if (filter.requiresResponsePayloadAccess(config, overrideConfig)) {
-            anyFilterRequiresResponsePayload = true;
-          }
+        } finally {
+          buildContext.invalidate();
         }
       }
 
@@ -929,7 +904,7 @@ final class XdsNameResolver extends NameResolver {
             anyFilterRequiresRequestPayload, anyFilterRequiresResponsePayload));
       }
       withRawMessage.addAll(filterInterceptors.build());
-      return combineInterceptors(withRawMessage.build());
+      return Filter.combineClientInterceptors(withRawMessage.build());
     }
 
     private void cleanUpRoutes(Status error) {

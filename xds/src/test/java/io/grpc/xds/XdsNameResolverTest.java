@@ -94,6 +94,7 @@ import io.grpc.testing.TestMethodDescriptors;
 import io.grpc.xds.ClusterSpecifierPlugin.NamedPluginConfig;
 import io.grpc.xds.FaultConfig.FaultAbort;
 import io.grpc.xds.FaultConfig.FaultDelay;
+import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
@@ -136,6 +137,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.After;
@@ -2078,10 +2080,108 @@ public class XdsNameResolverTest {
     ClientLifecycleFilter filter = multiProvider.instances.get(0);
     assertThat(filter.seenBuildOverrides)
         .containsExactly(vhostOverride, routeOverride, weightOverride, null).inOrder();
-    assertThat(filter.seenReqPayloadOverrides)
-        .containsExactly(vhostOverride, routeOverride, weightOverride, null).inOrder();
-    assertThat(filter.seenRespPayloadOverrides)
-        .containsExactly(vhostOverride, routeOverride, weightOverride, null).inOrder();
+  }
+
+  @Test
+  public void clientBuildContext_invalidatedAfterNormalReturnAndThrow() {
+    String parentType = "type.googleapis.com/grpc.test.CtxParent";
+    String childType = "type.googleapis.com/grpc.test.CtxChild";
+    ClientLifecycleFilterProvider parentProvider = new ClientLifecycleFilterProvider(parentType);
+    ClientLifecycleFilterProvider childProvider = new ClientLifecycleFilterProvider(childType);
+
+    NamedFilterConfig childCfg =
+        new NamedFilterConfig("child", new ClientLifecycleFilterConfig(childType, "child"));
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+    AtomicReference<ClientBuildContext> normalParentCtx = new AtomicReference<>();
+    AtomicReference<ClientBuildContext> normalChildCtx = new AtomicReference<>();
+    AtomicReference<ClientBuildContext> throwingChildCtx = new AtomicReference<>();
+    AtomicBoolean childThrows = new AtomicBoolean();
+    RuntimeException childBoom = new RuntimeException("child boom");
+
+    childProvider.onBuild = (ctx, override) -> {
+      assertThat(ctx.scheduler()).isSameInstanceAs(scheduler);
+      if (childThrows.get()) {
+        throwingChildCtx.set(ctx);
+        throw childBoom;
+      }
+      normalChildCtx.set(ctx);
+      return Filter.NOOP_CLIENT_INTERCEPTOR;
+    };
+
+    parentProvider.onBuild = (ctx, override) -> {
+      normalParentCtx.set(ctx);
+      assertThat(ctx.scheduler()).isSameInstanceAs(scheduler);
+
+      // Nested child normal return: child context is invalidated immediately on return, while
+      // parent context remains open.
+      childThrows.set(false);
+      ClientInterceptor nested = ctx.buildNestedInterceptor(childCfg);
+      assertThat(nested).isNotNull();
+      assertClientBuildContextInvalidated(normalChildCtx.get(), childCfg);
+      assertThat(ctx.scheduler()).isSameInstanceAs(scheduler);
+
+      // Nested child throw: child context is still invalidated in finally, while parent context
+      // remains open if parent catches the exception.
+      childThrows.set(true);
+      RuntimeException caught =
+          assertThrows(RuntimeException.class, () -> ctx.buildNestedInterceptor(childCfg));
+      assertThat(caught).isSameInstanceAs(childBoom);
+      assertClientBuildContextInvalidated(throwingChildCtx.get(), childCfg);
+      assertThat(ctx.scheduler()).isSameInstanceAs(scheduler);
+
+      childThrows.set(false);
+      return ctx.buildNestedInterceptorChain(ImmutableList.of(childCfg));
+    };
+
+    FilterRegistry registry = FilterRegistry.newRegistry()
+        .register(parentProvider, childProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+    ImmutableList<NamedFilterConfig> filters = ImmutableList.of(
+        new NamedFilterConfig("parent", new ClientLifecycleFilterConfig(parentType, "base")),
+        childCfg,
+        routerCfg);
+    xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), filters);
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+
+    assertThat(normalParentCtx.get()).isNotNull();
+    assertClientBuildContextInvalidated(normalParentCtx.get(), childCfg);
+
+    // Top-level filter throws from buildClientInterceptor: context must still be invalidated.
+    AtomicReference<ClientBuildContext> throwingParentCtx = new AtomicReference<>();
+    RuntimeException parentBoom = new RuntimeException("parent boom");
+    parentProvider.onBuild = (ctx, override) -> {
+      throwingParentCtx.set(ctx);
+      assertThat(ctx.scheduler()).isSameInstanceAs(scheduler);
+      throw parentBoom;
+    };
+    ImmutableList<NamedFilterConfig> updatedFilters = ImmutableList.of(
+        new NamedFilterConfig("parent", new ClientLifecycleFilterConfig(parentType, "throw")),
+        childCfg,
+        routerCfg);
+    AssertionError thrown = assertThrows(
+        AssertionError.class,
+        () -> xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), updatedFilters));
+    assertThat(thrown.getCause()).isSameInstanceAs(parentBoom);
+    assertThat(throwingParentCtx.get()).isNotNull();
+    assertClientBuildContextInvalidated(throwingParentCtx.get(), childCfg);
+  }
+
+  private static void assertClientBuildContextInvalidated(
+      ClientBuildContext ctx, NamedFilterConfig nestedCfg) {
+    assertThrows(IllegalStateException.class, ctx::scheduler);
+    assertThrows(IllegalStateException.class, ctx::requireRequestPayloadAccess);
+    assertThrows(IllegalStateException.class, ctx::requireResponsePayloadAccess);
+    assertThrows(IllegalStateException.class, () -> ctx.buildNestedInterceptor(nestedCfg));
+    assertThrows(
+        IllegalStateException.class,
+        () -> ctx.buildNestedInterceptorChain(ImmutableList.of(nestedCfg)));
   }
 
   private static final class ClientLifecycleFilterConfig implements FilterConfig {
@@ -2122,8 +2222,6 @@ public class XdsNameResolverTest {
   private static final class ClientLifecycleFilter implements Filter {
     final AtomicInteger closedCount = new AtomicInteger();
     final List<FilterConfig> seenBuildOverrides = new ArrayList<>();
-    final List<FilterConfig> seenReqPayloadOverrides = new ArrayList<>();
-    final List<FilterConfig> seenRespPayloadOverrides = new ArrayList<>();
     private final ClientLifecycleFilterProvider provider;
 
     ClientLifecycleFilter(ClientLifecycleFilterProvider provider) {
@@ -2135,7 +2233,10 @@ public class XdsNameResolverTest {
     public ClientInterceptor buildClientInterceptor(
         FilterConfig config,
         @Nullable FilterConfig overrideConfig,
-        ScheduledExecutorService scheduler) {
+        ClientBuildContext context) {
+      if (provider.onBuild != null) {
+        return provider.onBuild.apply(context, config);
+      }
       if (provider.throwOnOverrideLabel != null
           && overrideConfig instanceof ClientLifecycleFilterConfig
           && provider.throwOnOverrideLabel.equals(
@@ -2150,20 +2251,6 @@ public class XdsNameResolverTest {
           return next.newCall(method, callOptions);
         }
       };
-    }
-
-    @Override
-    public boolean requiresRequestPayloadAccess(
-        FilterConfig config, @Nullable FilterConfig overrideConfig) {
-      seenReqPayloadOverrides.add(overrideConfig);
-      return false;
-    }
-
-    @Override
-    public boolean requiresResponsePayloadAccess(
-        FilterConfig config, @Nullable FilterConfig overrideConfig) {
-      seenRespPayloadOverrides.add(overrideConfig);
-      return false;
     }
 
     @Override
@@ -2182,6 +2269,7 @@ public class XdsNameResolverTest {
     @Nullable String throwOnOverrideLabel;
     @Nullable RuntimeException buildException;
     @Nullable Consumer<ClientLifecycleFilter> onClose;
+    @Nullable BiFunction<ClientBuildContext, FilterConfig, ClientInterceptor> onBuild;
 
     ClientLifecycleFilterProvider(String... typeUrls) {
       this.typeUrls = typeUrls;
@@ -3806,6 +3894,91 @@ public class XdsNameResolverTest {
     xdsClient.deliverLdsUpdateWithFilters(vhost, filterStateTestConfigs(STATEFUL_1));
     createAndDeliverClusterUpdates(xdsClient, cluster1);
 
+    assertClusterResolutionResult(call1, cluster1);
+    assertThat(testCall.methodDescriptor.getRequestMarshaller())
+        .isNotSameInstanceAs(call1.methodDescriptor.getRequestMarshaller());
+    assertThat(testCall.methodDescriptor.getResponseMarshaller())
+        .isNotSameInstanceAs(call1.methodDescriptor.getResponseMarshaller());
+  }
+
+  @Test
+  public void rawMessageClientInterceptor_nullInterceptorDoesNotMergePayloadFlags() {
+    String parentType = "type.googleapis.com/grpc.test.PayloadParent";
+    String childType = "type.googleapis.com/grpc.test.PayloadChild";
+    ClientLifecycleFilterProvider parentProvider = new ClientLifecycleFilterProvider(parentType);
+    ClientLifecycleFilterProvider childProvider = new ClientLifecycleFilterProvider(childType);
+
+    NamedFilterConfig parentCfg =
+        new NamedFilterConfig("parent", new ClientLifecycleFilterConfig(parentType, "p"));
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+    FilterRegistry registry = FilterRegistry.newRegistry()
+        .register(parentProvider, childProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+    // Case 1: Top-level filter sets both payload flags but returns null interceptor.
+    AtomicInteger parentBuilds = new AtomicInteger();
+    AtomicInteger childBuilds = new AtomicInteger();
+    parentProvider.onBuild = (ctx, cfg) -> {
+      parentBuilds.incrementAndGet();
+      ctx.requireRequestPayloadAccess();
+      ctx.requireResponsePayloadAccess();
+      return null;
+    };
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), ImmutableList.of(parentCfg, routerCfg));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertThat(parentBuilds.get()).isEqualTo(1);
+    assertClusterResolutionResult(call1, cluster1);
+    assertThat(testCall.methodDescriptor).isSameInstanceAs(call1.methodDescriptor);
+
+    // Case 2: Nested child sets both payload flags and returns null, while parent returns non-null.
+    // Top-level child config is a no-op so payload flags can only propagate via buildNested.
+    NamedFilterConfig topChildNoopCfg =
+        new NamedFilterConfig("child", new ClientLifecycleFilterConfig(childType, "top-noop"));
+    NamedFilterConfig nestedChildNullCfg =
+        new NamedFilterConfig("child", new ClientLifecycleFilterConfig(childType, "nested-null"));
+    NamedFilterConfig nestedChildActiveCfg =
+        new NamedFilterConfig("child", new ClientLifecycleFilterConfig(childType, "nested-active"));
+    childProvider.onBuild = (ctx, cfg) -> {
+      String label = ((ClientLifecycleFilterConfig) cfg).label;
+      if ("top-noop".equals(label)) {
+        return null;
+      }
+      childBuilds.incrementAndGet();
+      ctx.requireRequestPayloadAccess();
+      ctx.requireResponsePayloadAccess();
+      return "nested-active".equals(label) ? Filter.NOOP_CLIENT_INTERCEPTOR : null;
+    };
+    parentProvider.onBuild = (ctx, cfg) -> {
+      parentBuilds.incrementAndGet();
+      assertThat(ctx.buildNestedInterceptor(nestedChildNullCfg)).isNull();
+      return Filter.NOOP_CLIENT_INTERCEPTOR;
+    };
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), ImmutableList.of(parentCfg, topChildNoopCfg, routerCfg));
+    assertThat(parentBuilds.get()).isEqualTo(2);
+    assertThat(childBuilds.get()).isEqualTo(1);
+    assertClusterResolutionResult(call1, cluster1);
+    assertThat(testCall.methodDescriptor).isSameInstanceAs(call1.methodDescriptor);
+
+    // Case 3: Nested child sets both payload flags and returns non-null -> flags ARE merged!
+    NamedFilterConfig parentCfg3 =
+        new NamedFilterConfig("parent", new ClientLifecycleFilterConfig(parentType, "p3"));
+    parentProvider.onBuild = (ctx, cfg) -> {
+      parentBuilds.incrementAndGet();
+      assertThat(ctx.buildNestedInterceptor(nestedChildActiveCfg)).isNotNull();
+      return Filter.NOOP_CLIENT_INTERCEPTOR;
+    };
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), ImmutableList.of(parentCfg3, topChildNoopCfg, routerCfg));
+    assertThat(parentBuilds.get()).isEqualTo(3);
+    assertThat(childBuilds.get()).isEqualTo(2);
     assertClusterResolutionResult(call1, cluster1);
     assertThat(testCall.methodDescriptor.getRequestMarshaller())
         .isNotSameInstanceAs(call1.methodDescriptor.getRequestMarshaller());

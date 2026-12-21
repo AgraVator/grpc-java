@@ -18,19 +18,31 @@ package io.grpc.xds;
 
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.google.auto.value.AutoValue;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Message;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
+import io.grpc.ClientInterceptors;
+import io.grpc.InternalServerInterceptors;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.MetricRecorder;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -248,37 +260,218 @@ interface Filter extends Closeable {
         Message rawProtoMessage, FilterConfigParseContext context);
   }
 
+  ClientInterceptor NOOP_CLIENT_INTERCEPTOR = new ClientInterceptor() {
+    @Override
+    public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+        MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+      return next.newCall(method, callOptions);
+    }
+  };
+
+  ServerInterceptor NOOP_SERVER_INTERCEPTOR = new ServerInterceptor() {
+    @Override
+    public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+        ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      return next.startCall(call, headers);
+    }
+  };
+
+  /**
+   * Combines client interceptors into a single interceptor executing them in list order.
+   */
+  static ClientInterceptor combineClientInterceptors(List<ClientInterceptor> interceptors) {
+    if (interceptors.isEmpty()) {
+      return NOOP_CLIENT_INTERCEPTOR;
+    }
+    if (interceptors.size() == 1) {
+      return interceptors.get(0);
+    }
+    final ImmutableList<ClientInterceptor> chain = ImmutableList.copyOf(interceptors);
+    return new ClientInterceptor() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+          MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+        return ClientInterceptors.interceptForward(next, chain).newCall(method, callOptions);
+      }
+    };
+  }
+
+  /**
+   * Combines server interceptors into a single interceptor executing them in list order.
+   */
+  static ServerInterceptor combineServerInterceptors(List<ServerInterceptor> interceptors) {
+    if (interceptors.isEmpty()) {
+      return NOOP_SERVER_INTERCEPTOR;
+    }
+    if (interceptors.size() == 1) {
+      return interceptors.get(0);
+    }
+    final ImmutableList<ServerInterceptor> chain = ImmutableList.copyOf(interceptors);
+    return new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+          ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        for (int i = chain.size() - 1; i >= 0; i--) {
+          next = InternalServerInterceptors.interceptCallHandlerCreate(chain.get(i), next);
+        }
+        return next.startCall(call, headers);
+      }
+    };
+  }
+
+  /**
+   * Per-build context passed to {@link Filter#buildClientInterceptor}. Invalidated immediately
+   * after the build call returns; filters must not retain a reference to it.
+   */
+  final class ClientBuildContext {
+    private final ScheduledExecutorService scheduler;
+    private Map<String, Filter> activeFilters;
+    private boolean requiresRequestPayload;
+    private boolean requiresResponsePayload;
+    private boolean invalidated;
+
+    ClientBuildContext(ScheduledExecutorService scheduler, Map<String, Filter> activeFilters) {
+      this.scheduler = checkNotNull(scheduler, "scheduler");
+      this.activeFilters = checkNotNull(activeFilters, "activeFilters");
+    }
+
+    static ClientBuildContext forTesting(ScheduledExecutorService scheduler) {
+      return new ClientBuildContext(scheduler, Collections.emptyMap());
+    }
+
+    ScheduledExecutorService scheduler() {
+      checkOpen();
+      return scheduler;
+    }
+
+    void requireRequestPayloadAccess() {
+      checkOpen();
+      requiresRequestPayload = true;
+    }
+
+    void requireResponsePayloadAccess() {
+      checkOpen();
+      requiresResponsePayload = true;
+    }
+
+    boolean requiresRequestPayloadAccess() {
+      return requiresRequestPayload;
+    }
+
+    boolean requiresResponsePayloadAccess() {
+      return requiresResponsePayload;
+    }
+
+    @Nullable
+    ClientInterceptor buildNestedInterceptor(NamedFilterConfig nested) {
+      checkOpen();
+      checkNotNull(nested, "nested");
+      String key = nested.filterStateKey();
+      Filter filter = checkNotNull(activeFilters.get(key), "No active filter for %s", key);
+      ClientBuildContext childCtx = new ClientBuildContext(scheduler, activeFilters);
+      try {
+        ClientInterceptor interceptor =
+            filter.buildClientInterceptor(nested.filterConfig, null, childCtx);
+        if (interceptor != null) {
+          this.requiresRequestPayload |= childCtx.requiresRequestPayload;
+          this.requiresResponsePayload |= childCtx.requiresResponsePayload;
+        }
+        return interceptor;
+      } finally {
+        childCtx.invalidate();
+      }
+    }
+
+    @Nullable
+    ClientInterceptor buildNestedInterceptorChain(List<NamedFilterConfig> nested) {
+      checkOpen();
+      checkNotNull(nested, "nested");
+      List<ClientInterceptor> interceptors = new ArrayList<>(nested.size());
+      for (NamedFilterConfig cfg : nested) {
+        ClientInterceptor interceptor = buildNestedInterceptor(cfg);
+        if (interceptor != null) {
+          interceptors.add(interceptor);
+        }
+      }
+      return interceptors.isEmpty() ? null : combineClientInterceptors(interceptors);
+    }
+
+    void invalidate() {
+      invalidated = true;
+      activeFilters = null;
+    }
+
+    private void checkOpen() {
+      checkState(!invalidated, "ClientBuildContext has been invalidated");
+    }
+  }
+
+  /**
+   * Per-build context passed to {@link Filter#buildServerInterceptor}. Invalidated immediately
+   * after the build call returns; filters must not retain a reference to it.
+   */
+  final class ServerBuildContext {
+    private Map<String, Filter> activeFilters;
+    private boolean invalidated;
+
+    ServerBuildContext(Map<String, Filter> activeFilters) {
+      this.activeFilters = checkNotNull(activeFilters, "activeFilters");
+    }
+
+    static ServerBuildContext empty() {
+      return new ServerBuildContext(Collections.emptyMap());
+    }
+
+    @Nullable
+    ServerInterceptor buildNestedInterceptor(NamedFilterConfig nested) {
+      checkOpen();
+      checkNotNull(nested, "nested");
+      String key = nested.filterStateKey();
+      Filter filter = checkNotNull(activeFilters.get(key), "No active filter for %s", key);
+      ServerBuildContext childCtx = new ServerBuildContext(activeFilters);
+      try {
+        return filter.buildServerInterceptor(nested.filterConfig, null, childCtx);
+      } finally {
+        childCtx.invalidate();
+      }
+    }
+
+    @Nullable
+    ServerInterceptor buildNestedInterceptorChain(List<NamedFilterConfig> nested) {
+      checkOpen();
+      checkNotNull(nested, "nested");
+      List<ServerInterceptor> interceptors = new ArrayList<>(nested.size());
+      for (NamedFilterConfig cfg : nested) {
+        ServerInterceptor interceptor = buildNestedInterceptor(cfg);
+        if (interceptor != null) {
+          interceptors.add(interceptor);
+        }
+      }
+      return interceptors.isEmpty() ? null : combineServerInterceptors(interceptors);
+    }
+
+    void invalidate() {
+      invalidated = true;
+      activeFilters = null;
+    }
+
+    private void checkOpen() {
+      checkState(!invalidated, "ServerBuildContext has been invalidated");
+    }
+  }
+
   /** Uses the FilterConfigs produced above to produce an HTTP filter interceptor for clients. */
   @Nullable
   default ClientInterceptor buildClientInterceptor(
-      FilterConfig config, @Nullable FilterConfig overrideConfig,
-      ScheduledExecutorService scheduler) {
+      FilterConfig config, @Nullable FilterConfig overrideConfig, ClientBuildContext context) {
     return null;
   }
 
   /** Uses the FilterConfigs produced above to produce an HTTP filter interceptor for the server. */
   @Nullable
   default ServerInterceptor buildServerInterceptor(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
+      FilterConfig config, @Nullable FilterConfig overrideConfig, ServerBuildContext context) {
     return null;
-  }
-
-  /**
-   * Returns true if this filter requires access to the request message payloads for the given
-   * configuration.
-   */
-  default boolean requiresRequestPayloadAccess(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
-    return false;
-  }
-
-  /**
-   * Returns true if this filter requires access to the response message payloads for the given
-   * configuration.
-   */
-  default boolean requiresResponsePayloadAccess(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
-    return false;
   }
 
   /**

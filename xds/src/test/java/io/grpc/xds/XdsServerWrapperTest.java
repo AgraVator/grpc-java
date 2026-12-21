@@ -26,6 +26,7 @@ import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
@@ -66,6 +67,7 @@ import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
+import io.grpc.xds.Filter.ServerBuildContext;
 import io.grpc.xds.FilterChainMatchingProtocolNegotiators.FilterChainMatchingHandler.FilterChainSelector;
 import io.grpc.xds.StatefulFilter.Config;
 import io.grpc.xds.VirtualHost.Route;
@@ -99,6 +101,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.After;
@@ -1471,8 +1474,10 @@ public class XdsServerWrapperTest {
         return next.startCall(call, headers);
       }
     };
-    when(filter.buildServerInterceptor(f0, null)).thenReturn(interceptor0);
-    when(filter.buildServerInterceptor(f0, f0Override)).thenReturn(interceptor1);
+    when(filter.buildServerInterceptor(eq(f0), isNull(), any(ServerBuildContext.class)))
+        .thenReturn(interceptor0);
+    when(filter.buildServerInterceptor(eq(f0), eq(f0Override), any(ServerBuildContext.class)))
+        .thenReturn(interceptor1);
     Route route = Route.forAction(routeMatch, null,
         ImmutableMap.<String, FilterConfig>of());
     VirtualHost virtualHost  = VirtualHost.create(
@@ -1545,8 +1550,10 @@ public class XdsServerWrapperTest {
         return next.startCall(call, headers);
       }
     };
-    when(filter.buildServerInterceptor(f0, null)).thenReturn(interceptor0);
-    when(filter.buildServerInterceptor(f0, f0Override)).thenReturn(interceptor1);
+    when(filter.buildServerInterceptor(eq(f0), isNull(), any(ServerBuildContext.class)))
+        .thenReturn(interceptor0);
+    when(filter.buildServerInterceptor(eq(f0), eq(f0Override), any(ServerBuildContext.class)))
+        .thenReturn(interceptor1);
     RouteMatch routeMatch =
         RouteMatch.create(
             PathMatcher.fromPath("/FooService/barMethod", true),
@@ -2531,6 +2538,97 @@ public class XdsServerWrapperTest {
         distinctOverrideVhost, distinctOverrideRoute, null).inOrder();
   }
 
+  @Test
+  public void serverBuildContext_invalidatedAfterNormalReturnAndThrow() {
+    String parentType = "type.googleapis.com/grpc.test.ServerCtxParent";
+    String childType = "type.googleapis.com/grpc.test.ServerCtxChild";
+    LifecycleTestFilterProvider parentProvider = new LifecycleTestFilterProvider(parentType);
+    LifecycleTestFilterProvider childProvider = new LifecycleTestFilterProvider(childType);
+
+    NamedFilterConfig parentCfg =
+        new NamedFilterConfig("parent", new LifecycleFilterConfig(parentType, "p"));
+    NamedFilterConfig childCfg =
+        new NamedFilterConfig("child", new LifecycleFilterConfig(childType, "c"));
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+    // ServerBuildContext.empty() returns fresh independent instances.
+    ServerBuildContext empty1 = ServerBuildContext.empty();
+    ServerBuildContext empty2 = ServerBuildContext.empty();
+    assertThat(empty1).isNotSameInstanceAs(empty2);
+    empty1.invalidate();
+    assertServerBuildContextInvalidated(empty1, childCfg);
+    assertThat(empty2.buildNestedInterceptorChain(ImmutableList.of())).isNull();
+
+    AtomicReference<ServerBuildContext> normalParentCtx = new AtomicReference<>();
+    AtomicReference<ServerBuildContext> normalChildCtx = new AtomicReference<>();
+    AtomicReference<ServerBuildContext> throwingChildCtx = new AtomicReference<>();
+    AtomicBoolean childThrows = new AtomicBoolean();
+    RuntimeException childBoom = new RuntimeException("server child boom");
+
+    childProvider.onBuild = (ctx, override) -> {
+      if (childThrows.get()) {
+        throwingChildCtx.set(ctx);
+        throw childBoom;
+      }
+      normalChildCtx.set(ctx);
+      return Filter.NOOP_SERVER_INTERCEPTOR;
+    };
+
+    parentProvider.onBuild = (ctx, override) -> {
+      normalParentCtx.set(ctx);
+
+      // Nested child normal return: child context invalidated immediately while parent stays open.
+      childThrows.set(false);
+      assertThat(ctx.buildNestedInterceptor(childCfg)).isNotNull();
+      assertServerBuildContextInvalidated(normalChildCtx.get(), childCfg);
+
+      // Nested child throw: child context invalidated in finally while parent stays open.
+      childThrows.set(true);
+      RuntimeException caught =
+          assertThrows(RuntimeException.class, () -> ctx.buildNestedInterceptor(childCfg));
+      assertThat(caught).isSameInstanceAs(childBoom);
+      assertServerBuildContextInvalidated(throwingChildCtx.get(), childCfg);
+
+      childThrows.set(false);
+      return ctx.buildNestedInterceptorChain(ImmutableList.of(childCfg));
+    };
+
+    FilterRegistry registry = FilterRegistry.newRegistry()
+        .register(parentProvider, childProvider, ROUTER_FILTER_PROVIDER);
+    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
+
+    VirtualHost vhost = filterStateTestVhost("vhost-ctx");
+    FilterChain chain = createFilterChain(
+        "chain_ctx", createHcm(vhost, ImmutableList.of(parentCfg, childCfg, routerCfg)));
+    xdsClient.deliverLdsUpdate(chain, null);
+    verifyServerStarted(serverStart);
+
+    assertThat(normalParentCtx.get()).isNotNull();
+    assertServerBuildContextInvalidated(normalParentCtx.get(), childCfg);
+
+    // Top-level filter throws from buildServerInterceptor: context must still be invalidated.
+    AtomicReference<ServerBuildContext> throwingParentCtx = new AtomicReference<>();
+    parentProvider.onBuild = (ctx, override) -> {
+      throwingParentCtx.set(ctx);
+      throw new RuntimeException("server parent boom");
+    };
+    FilterChain chain2 = createFilterChain(
+        "chain_ctx_2", createHcm(vhost, ImmutableList.of(parentCfg, childCfg, routerCfg)));
+    xdsClient.deliverLdsUpdate(chain2, null);
+
+    assertThat(throwingParentCtx.get()).isNotNull();
+    assertServerBuildContextInvalidated(throwingParentCtx.get(), childCfg);
+  }
+
+  private static void assertServerBuildContextInvalidated(
+      ServerBuildContext ctx, NamedFilterConfig nestedCfg) {
+    assertThrows(IllegalStateException.class, () -> ctx.buildNestedInterceptor(nestedCfg));
+    assertThrows(
+        IllegalStateException.class,
+        () -> ctx.buildNestedInterceptorChain(ImmutableList.of(nestedCfg)));
+  }
+
   private static final class LifecycleFilterConfig implements FilterConfig {
     private final String typeUrl;
     final String label;
@@ -2591,7 +2689,10 @@ public class XdsServerWrapperTest {
     @Nullable
     @Override
     public ServerInterceptor buildServerInterceptor(
-        FilterConfig config, @Nullable FilterConfig overrideConfig) {
+        FilterConfig config, @Nullable FilterConfig overrideConfig, ServerBuildContext context) {
+      if (provider.onBuild != null) {
+        return provider.onBuild.apply(context, overrideConfig);
+      }
       if (provider.throwOnOverrideLabel != null
           && overrideConfig instanceof LifecycleFilterConfig
           && provider.throwOnOverrideLabel.equals(((LifecycleFilterConfig) overrideConfig).label)) {
@@ -2616,6 +2717,7 @@ public class XdsServerWrapperTest {
     boolean throwOnNewInstance;
     @Nullable String throwOnOverrideLabel;
     @Nullable Consumer<LifecycleTestFilter> onClose;
+    @Nullable BiFunction<ServerBuildContext, FilterConfig, ServerInterceptor> onBuild;
 
     LifecycleTestFilterProvider(String... typeUrls) {
       this.typeUrls = typeUrls;

@@ -30,7 +30,6 @@ import com.google.common.util.concurrent.SettableFuture;
 import io.envoyproxy.envoy.config.core.v3.SocketAddress.Protocol;
 import io.grpc.Attributes;
 import io.grpc.ChannelConfigurator;
-import io.grpc.InternalServerInterceptors;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.MetricRecorder;
@@ -52,6 +51,7 @@ import io.grpc.xds.EnvoyServerProtoData.FilterChain;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
+import io.grpc.xds.Filter.ServerBuildContext;
 import io.grpc.xds.Filter.StagedFilters;
 import io.grpc.xds.FilterChainMatchingProtocolNegotiators.FilterChainMatchingHandler.FilterChainSelector;
 import io.grpc.xds.ThreadSafeRandom.ThreadSafeRandomImpl;
@@ -429,13 +429,6 @@ final class XdsServerWrapper extends Server {
     private boolean selectorNeedsUpdate;
     private boolean stopped;
     private List<SavedRdsChain> savedRdsChains = new ArrayList<>();
-    private final ServerInterceptor noopInterceptor = new ServerInterceptor() {
-      @Override
-      public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
-          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-        return next.startCall(call, headers);
-      }
-    };
 
     private DiscoveryState(String resourceName) {
       this.resourceName = checkNotNull(resourceName, "resourceName");
@@ -724,7 +717,7 @@ final class XdsServerWrapper extends Server {
         for (Route route : virtualHost.routes()) {
           // Short circuit.
           if (filterConfigs == null) {
-            perRouteInterceptors.put(route, noopInterceptor);
+            perRouteInterceptors.put(route, Filter.NOOP_SERVER_INTERCEPTOR);
             continue;
           }
 
@@ -741,7 +734,13 @@ final class XdsServerWrapper extends Server {
 
             Filter filter = chainFilters.get(filterKey);
             checkNotNull(filter, "chainFilters.get(%s)", filterKey);
-            ServerInterceptor interceptor = filter.buildServerInterceptor(config, overrideConfig);
+            ServerBuildContext buildContext = new ServerBuildContext(chainFilters);
+            ServerInterceptor interceptor;
+            try {
+              interceptor = filter.buildServerInterceptor(config, overrideConfig, buildContext);
+            } finally {
+              buildContext.invalidate();
+            }
 
             if (interceptor != null) {
               interceptors.add(interceptor);
@@ -750,32 +749,11 @@ final class XdsServerWrapper extends Server {
 
           // Combine interceptors produced by different filters into a single one that executes
           // them sequentially. The order is preserved.
-          perRouteInterceptors.put(route, combineInterceptors(interceptors));
+          perRouteInterceptors.put(route, Filter.combineServerInterceptors(interceptors));
         }
       }
 
       return perRouteInterceptors.buildOrThrow();
-    }
-
-    private ServerInterceptor combineInterceptors(final List<ServerInterceptor> interceptors) {
-      if (interceptors.isEmpty()) {
-        return noopInterceptor;
-      }
-      if (interceptors.size() == 1) {
-        return interceptors.get(0);
-      }
-      return new ServerInterceptor() {
-        @Override
-        public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
-            Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-          // intercept forward
-          for (int i = interceptors.size() - 1; i >= 0; i--) {
-            next = InternalServerInterceptors.interceptCallHandlerCreate(
-                interceptors.get(i), next);
-          }
-          return next.startCall(call, headers);
-        }
-      };
     }
 
     private void handleConfigNotFoundOrMismatch(StatusException exception) {
@@ -970,14 +948,6 @@ final class XdsServerWrapper extends Server {
 
   @VisibleForTesting
   final class ConfigApplyingInterceptor implements ServerInterceptor {
-    private final ServerInterceptor noopInterceptor = new ServerInterceptor() {
-      @Override
-      public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
-          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-        return next.startCall(call, headers);
-      }
-    };
-
     @Override
     public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
         Metadata headers, ServerCallHandler<ReqT, RespT> next) {
@@ -1018,7 +988,7 @@ final class XdsServerWrapper extends Server {
             + "route: only Route.non_forwarding_action should be allowed."), new Metadata());
         return new ServerCall.Listener<ReqT>() {};
       }
-      ServerInterceptor routeInterceptor = noopInterceptor;
+      ServerInterceptor routeInterceptor = Filter.NOOP_SERVER_INTERCEPTOR;
       Map<Route, ServerInterceptor> perRouteInterceptors = routingConfig.interceptors();
       if (perRouteInterceptors != null && perRouteInterceptors.get(selectedRoute) != null) {
         routeInterceptor = perRouteInterceptors.get(selectedRoute);

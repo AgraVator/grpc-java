@@ -17,8 +17,11 @@
 package io.grpc.xds;
 
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.auto.value.AutoValue;
 import com.google.common.base.MoreObjects;
+import com.google.common.base.Throwables;
 import com.google.protobuf.Message;
 import io.grpc.ClientInterceptor;
 import io.grpc.MetricRecorder;
@@ -26,8 +29,14 @@ import io.grpc.ServerInterceptor;
 import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import java.io.Closeable;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
@@ -43,6 +52,136 @@ interface Filter extends Closeable {
   /** Represents an opaque data structure holding configuration for a filter. */
   interface FilterConfig {
     String typeUrl();
+  }
+
+  /**
+   * Looks up the most specific per-filter override config for {@code name}, with precedence
+   * {@code weight} &gt; {@code route} &gt; {@code vhost}.
+   */
+  @Nullable
+  static FilterConfig lookupOverride(
+      String name,
+      @Nullable VirtualHost vhost,
+      @Nullable VirtualHost.Route route,
+      @Nullable VirtualHost.Route.RouteAction.ClusterWeight weight) {
+    FilterConfig override = weight != null ? weight.filterConfigOverrides().get(name) : null;
+    if (override == null && route != null) {
+      override = route.filterConfigOverrides().get(name);
+    }
+    return override != null || vhost == null ? override : vhost.filterConfigOverrides().get(name);
+  }
+
+  /**
+   * Returns {@code true} if {@code overrideConfig} is non-null and its registered {@link Provider}
+   * matches that of {@code topConfig}.
+   */
+  static boolean isCompatibleOverride(
+      FilterConfig topConfig, @Nullable FilterConfig overrideConfig, FilterRegistry registry) {
+    if (overrideConfig == null
+        || topConfig.typeUrl() == null
+        || overrideConfig.typeUrl() == null) {
+      return false;
+    }
+    Filter.Provider topProvider = registry.get(topConfig.typeUrl());
+    return topProvider != null && topProvider == registry.get(overrideConfig.typeUrl());
+  }
+
+  /** Result of staging filter instances prior to swapping active configuration. */
+  final class StagedFilters {
+    final Map<String, Filter> next;
+    final List<Filter> newlyCreated;
+    final List<Filter> toClose;
+
+    StagedFilters(Map<String, Filter> next, List<Filter> newlyCreated, List<Filter> toClose) {
+      this.next = next;
+      this.newlyCreated = newlyCreated;
+      this.toClose = toClose;
+    }
+  }
+
+  /**
+   * Stages the next active filter map without mutating {@code current}, reusing existing instances
+   * by {@link NamedFilterConfig#filterStateKey()}, instantiating missing ones (rolling back any
+   * newly created instances if instantiation fails), and collecting removed instances to close
+   * post-swap.
+   */
+  static StagedFilters stageFilters(
+      Map<String, Filter> current,
+      @Nullable List<NamedFilterConfig> desired,
+      FilterRegistry registry,
+      Function<NamedFilterConfig, FilterContext> ctxFactory) {
+    Map<String, Filter> next = new HashMap<>();
+    List<Filter> newlyCreated = new ArrayList<>();
+    try {
+      if (desired != null) {
+        for (NamedFilterConfig cfg : desired) {
+          String key = cfg.filterStateKey();
+          if (next.containsKey(key)) {
+            continue;
+          }
+          Filter existing = current.get(key);
+          if (existing != null) {
+            next.put(key, existing);
+          } else {
+            String typeUrl = cfg.filterConfig.typeUrl();
+            Filter.Provider provider = checkNotNull(registry.get(typeUrl), "provider %s", typeUrl);
+            Filter created = checkNotNull(
+                provider.newInstance(ctxFactory.apply(cfg)), "filter %s", key);
+            newlyCreated.add(created);
+            next.put(key, created);
+          }
+        }
+      }
+    } catch (Throwable t) {
+      closeAllAddingSuppressed(newlyCreated, t);
+      throw t;
+    }
+    List<Filter> toClose = new ArrayList<>();
+    for (Map.Entry<String, Filter> entry : current.entrySet()) {
+      if (!next.containsKey(entry.getKey())) {
+        toClose.add(entry.getValue());
+      }
+    }
+    return new StagedFilters(next, newlyCreated, toClose);
+  }
+
+  /**
+   * Closes every filter in {@code filters} without short-circuiting if one throws, attaching any
+   * subsequent exceptions as suppressed on the first and rethrowing it.
+   */
+  static void closeAll(Collection<Filter> filters) {
+    Throwable first = null;
+    for (Filter filter : filters) {
+      try {
+        filter.close();
+      } catch (Throwable t) {
+        if (first == null) {
+          first = t;
+        } else if (first != t) {
+          first.addSuppressed(t);
+        }
+      }
+    }
+    if (first != null) {
+      Throwables.throwIfUnchecked(first);
+      throw new AssertionError(first);
+    }
+  }
+
+  /**
+   * Closes every filter in {@code filters} during rollback, attaching any exceptions as suppressed
+   * on {@code primary} so rollback failures never mask the primary exception.
+   */
+  static void closeAllAddingSuppressed(Collection<Filter> filters, Throwable primary) {
+    for (Filter filter : filters) {
+      try {
+        filter.close();
+      } catch (Throwable t) {
+        if (primary != t) {
+          primary.addSuppressed(t);
+        }
+      }
+    }
   }
 
   /**

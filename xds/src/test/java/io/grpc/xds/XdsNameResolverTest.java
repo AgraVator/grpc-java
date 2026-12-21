@@ -23,6 +23,7 @@ import static io.grpc.xds.FaultFilter.HEADER_ABORT_HTTP_STATUS_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_ABORT_PERCENTAGE_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_DELAY_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_DELAY_PERCENTAGE_KEY;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -43,6 +44,7 @@ import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import com.google.protobuf.Message;
 import com.google.protobuf.util.Durations;
 import com.google.re2j.Pattern;
 import io.grpc.CallOptions;
@@ -93,6 +95,7 @@ import io.grpc.xds.ClusterSpecifierPlugin.NamedPluginConfig;
 import io.grpc.xds.FaultConfig.FaultAbort;
 import io.grpc.xds.FaultConfig.FaultDelay;
 import io.grpc.xds.Filter.FilterConfig;
+import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.RouteLookupServiceClusterSpecifierPlugin.RlsPluginConfig;
@@ -129,8 +132,11 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -1724,6 +1730,498 @@ public class XdsNameResolverTest {
     assertThat(lds1Filter2.isShutdown()).isFalse();
   }
 
+  @Test
+  public void filterState_postSwapClose_onValidUpdateAndError() {
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+    FilterRegistry registry = FilterRegistry.newRegistry()
+        .register(statefulProvider, ROUTER_FILTER_PROVIDER);
+    AtomicReference<Consumer<ResolutionResult>> onResult2Callback = new AtomicReference<>();
+    NameResolver.Listener2 realListener = new NameResolver.Listener2() {
+      @Override
+      public Status onResult2(ResolutionResult resolutionResult) {
+        Consumer<ResolutionResult> callback = onResult2Callback.get();
+        if (callback != null) {
+          callback.accept(resolutionResult);
+        }
+        return Status.OK;
+      }
+
+      @Override
+      public void onResult(ResolutionResult resolutionResult) {
+        onResult2(resolutionResult);
+      }
+
+      @Override
+      public void onError(Status error) {
+        throw new AssertionError("Unexpected onError: " + error);
+      }
+    };
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(realListener);
+
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    VirtualHost vhost = filterStateTestVhost();
+
+    // LDS 1: create STATEFUL_1 and STATEFUL_2.
+    xdsClient.deliverLdsUpdateWithFilters(vhost, filterStateTestConfigs(STATEFUL_1, STATEFUL_2));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertThat(statefulProvider.getAllInstances()).hasSize(2);
+    StatefulFilter filter1 = statefulProvider.getInstance(0);
+    StatefulFilter filter2 = statefulProvider.getInstance(1);
+    assertThat(filter1.isShutdown()).isFalse();
+    assertThat(filter2.isShutdown()).isFalse();
+
+    // LDS 2: remove STATEFUL_2; filter2 must still be open during onResult2 and closed post-swap.
+    AtomicBoolean onResult2Invoked = new AtomicBoolean();
+    AtomicBoolean filter2ClosedDuringOnResult2 = new AtomicBoolean(true);
+    onResult2Callback.set(result -> {
+      onResult2Invoked.set(true);
+      filter2ClosedDuringOnResult2.set(filter2.isShutdown());
+      InternalConfigSelector selector = result.getAttributes().get(InternalConfigSelector.KEY);
+      Result selected = selector.selectConfig(
+          newPickSubchannelArgs(call1.methodDescriptor, new Metadata(), CallOptions.DEFAULT));
+      assertThat(selected.getStatus().isOk()).isTrue();
+    });
+    xdsClient.deliverLdsUpdateWithFilters(vhost, filterStateTestConfigs(STATEFUL_1));
+    assertThat(onResult2Invoked.get()).isTrue();
+    assertThat(filter2ClosedDuringOnResult2.get()).isFalse();
+    assertThat(filter2.isShutdown()).isTrue();
+    assertThat(filter1.isShutdown()).isFalse();
+
+    // LDS NOT_FOUND: cleanUpRoutes swaps routingConfig & notifies onResult2 BEFORE closing filter1.
+    AtomicBoolean errorOnResult2Invoked = new AtomicBoolean();
+    AtomicBoolean filter1ClosedDuringErrorOnResult2 = new AtomicBoolean(true);
+    onResult2Callback.set(result -> {
+      errorOnResult2Invoked.set(true);
+      filter1ClosedDuringErrorOnResult2.set(filter1.isShutdown());
+      InternalConfigSelector selector = result.getAttributes().get(InternalConfigSelector.KEY);
+      Result selected = selector.selectConfig(
+          newPickSubchannelArgs(call1.methodDescriptor, new Metadata(), CallOptions.DEFAULT));
+      assertThat(selected.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    });
+    xdsClient.deliverLdsResourceNotFound();
+    assertThat(errorOnResult2Invoked.get()).isTrue();
+    assertThat(filter1ClosedDuringErrorOnResult2.get()).isFalse();
+    assertThat(filter1.isShutdown()).isTrue();
+  }
+
+  @Test
+  public void filterState_rollbackOnNewInstanceAndBuildClientInterceptorThrow() {
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+    String failNewType = "type.googleapis.com/grpc.test.ClientFailNew";
+    ClientLifecycleFilterProvider failNewProvider = new ClientLifecycleFilterProvider(failNewType);
+    failNewProvider.throwOnNewInstance = new RuntimeException("newInstance boom");
+
+    String failBuildType = "type.googleapis.com/grpc.test.ClientFailBuild";
+    ClientLifecycleFilterProvider failBuildProvider =
+        new ClientLifecycleFilterProvider(failBuildType);
+    failBuildProvider.throwOnOverrideLabel = "bad";
+    failBuildProvider.buildException = new RuntimeException("build boom");
+
+    String rollbackThrowCloseType = "type.googleapis.com/grpc.test.RollbackThrowClose";
+    RuntimeException rollbackCloseErr = new RuntimeException("rollback close boom");
+    ClientLifecycleFilterProvider rollbackThrowCloseProvider =
+        new ClientLifecycleFilterProvider(rollbackThrowCloseType);
+    rollbackThrowCloseProvider.onClose = filter -> {
+      throw rollbackCloseErr;
+    };
+
+    FilterRegistry registry = FilterRegistry.newRegistry().register(
+        statefulProvider,
+        failNewProvider,
+        failBuildProvider,
+        rollbackThrowCloseProvider,
+        ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+    // LDS 1: establish live routing config on cluster1 with STATEFUL_1.
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), filterStateTestConfigs(STATEFUL_1));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    verify(mockListener).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector configSelector =
+        resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+    assertCallSelectClusterResult(call1, configSelector, cluster1, null);
+    StatefulFilter liveFilter1 = statefulProvider.getInstance(0);
+    assertThat(liveFilter1.isShutdown()).isFalse();
+    reset(mockListener);
+    when(mockListener.onResult2(any())).thenReturn(Status.OK);
+
+    // Case A: newInstance throws mid-staging; previously created filters are rolled back with
+    // close errors attached as suppressed, while liveFilter1 and cluster1 remain untouched.
+    Route routeToCluster2 = Route.forAction(
+        RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
+        RouteAction.forCluster(cluster2, NO_HASH_POLICIES, null, null, true),
+        NO_FILTER_OVERRIDES);
+    VirtualHost vhostCluster2 = VirtualHost.create(
+        "vhost-c2",
+        ImmutableList.of(expectedLdsResourceName),
+        ImmutableList.of(routeToCluster2),
+        NO_FILTER_OVERRIDES);
+    xdsClient.deliverLdsUpdateWithFilters(vhostCluster2, ImmutableList.of(
+        new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
+        new NamedFilterConfig(STATEFUL_2, new StatefulFilter.Config(STATEFUL_2)),
+        new NamedFilterConfig(
+            "rollback_throw", new ClientLifecycleFilterConfig(rollbackThrowCloseType, "rb")),
+        new NamedFilterConfig(
+            "fail_new", new ClientLifecycleFilterConfig(failNewType, "fn")),
+        routerCfg));
+    AssertionError errA = assertThrows(
+        AssertionError.class, () -> createAndDeliverClusterUpdates(xdsClient, cluster2));
+    assertThat(errA.getCause()).isSameInstanceAs(failNewProvider.throwOnNewInstance);
+    assertThat(errA.getCause().getSuppressed()).asList().containsExactly(rollbackCloseErr);
+    assertThat(statefulProvider.getAllInstances()).hasSize(2);
+    assertThat(statefulProvider.getInstance(1).isShutdown()).isTrue();
+    assertThat(rollbackThrowCloseProvider.instances).hasSize(1);
+    assertThat(rollbackThrowCloseProvider.instances.get(0).closedCount.get()).isEqualTo(1);
+    assertThat(liveFilter1.isShutdown()).isFalse();
+    verify(mockListener, never()).onResult2(any());
+    assertCallSelectClusterResult(call1, configSelector, cluster1, null);
+
+    // Case B: buildClientInterceptor throws during route building; all newly created filters are
+    // rolled back with close errors suppressed, and clusterRefs/routingConfig/activeFilters remain
+    // untouched.
+    Route badRouteToCluster2 = Route.forAction(
+        RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
+        RouteAction.forCluster(cluster2, NO_HASH_POLICIES, null, null, true),
+        ImmutableMap.of("fail_build", new ClientLifecycleFilterConfig(failBuildType, "bad")));
+    VirtualHost vhostBadCluster2 = VirtualHost.create(
+        "vhost-c2-bad",
+        ImmutableList.of(expectedLdsResourceName),
+        ImmutableList.of(badRouteToCluster2),
+        NO_FILTER_OVERRIDES);
+    AssertionError errB = assertThrows(AssertionError.class, () ->
+        xdsClient.deliverLdsUpdateWithFilters(vhostBadCluster2, ImmutableList.of(
+            new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
+            new NamedFilterConfig(STATEFUL_2, new StatefulFilter.Config(STATEFUL_2)),
+            new NamedFilterConfig(
+                "rollback_throw", new ClientLifecycleFilterConfig(rollbackThrowCloseType, "rb")),
+            new NamedFilterConfig(
+                "fail_build", new ClientLifecycleFilterConfig(failBuildType, "ok")),
+            routerCfg)));
+    assertThat(errB.getCause()).isSameInstanceAs(failBuildProvider.buildException);
+    assertThat(errB.getCause().getSuppressed()).asList().containsExactly(rollbackCloseErr);
+    assertThat(statefulProvider.getAllInstances()).hasSize(3);
+    assertThat(statefulProvider.getInstance(2).isShutdown()).isTrue();
+    assertThat(rollbackThrowCloseProvider.instances).hasSize(2);
+    assertThat(rollbackThrowCloseProvider.instances.get(1).closedCount.get()).isEqualTo(1);
+    assertThat(failBuildProvider.instances).hasSize(1);
+    assertThat(failBuildProvider.instances.get(0).closedCount.get()).isEqualTo(1);
+    assertThat(liveFilter1.isShutdown()).isFalse();
+    verify(mockListener, never()).onResult2(any());
+    assertCallSelectClusterResult(call1, configSelector, cluster1, null);
+
+    // Subsequent valid LDS back to cluster1 cancels cluster2's CDS watch, confirming no cluster2
+    // subscription was leaked into clusterRefs during either failed update.
+    xdsClient.deliverLdsUpdateWithFilters(
+        filterStateTestVhost(), filterStateTestConfigs(STATEFUL_1));
+    assertThat(xdsClient.cdsWatchers.get(cluster2)).isEmpty();
+    assertThat(liveFilter1.isShutdown()).isFalse();
+    assertClusterResolutionResult(call1, cluster1);
+  }
+
+  @Test
+  public void filterState_closeResilience_allFiltersClosedWithSuppressedAndShutdownReturnsClient() {
+    String throwCloseType1 = "type.googleapis.com/grpc.test.ThrowClose1";
+    String throwCloseType2 = "type.googleapis.com/grpc.test.ThrowClose2";
+    RuntimeException err1 = new RuntimeException("close boom 1");
+    RuntimeException err2 = new RuntimeException("close boom 2");
+
+    ClientLifecycleFilterProvider throwProvider1 =
+        new ClientLifecycleFilterProvider(throwCloseType1);
+    throwProvider1.onClose = filter -> {
+      throw err1;
+    };
+    ClientLifecycleFilterProvider throwProvider2 =
+        new ClientLifecycleFilterProvider(throwCloseType2);
+    throwProvider2.onClose = filter -> {
+      throw err2;
+    };
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+
+    FilterRegistry registry = FilterRegistry.newRegistry().register(
+        throwProvider1, throwProvider2, statefulProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    VirtualHost vhost = filterStateTestVhost();
+    NamedFilterConfig throwCfg1 =
+        new NamedFilterConfig("t1", new ClientLifecycleFilterConfig(throwCloseType1, "1"));
+    NamedFilterConfig throwCfg2 =
+        new NamedFilterConfig("t2", new ClientLifecycleFilterConfig(throwCloseType2, "2"));
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+    // LDS 1: install two throwing-close filters and one normal StatefulFilter.
+    xdsClient.deliverLdsUpdateWithFilters(vhost, ImmutableList.of(
+        throwCfg1,
+        new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
+        throwCfg2,
+        routerCfg));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertClusterResolutionResult(call1, cluster1);
+    ClientLifecycleFilter tFilter1 = throwProvider1.instances.get(0);
+    ClientLifecycleFilter tFilter2 = throwProvider2.instances.get(0);
+    StatefulFilter sFilter1 = statefulProvider.getInstance(0);
+
+    // LDS 2: remove all three; every filter is closed and the second exception is suppressed.
+    AssertionError thrown = assertThrows(AssertionError.class, () ->
+        xdsClient.deliverLdsUpdateWithFilters(vhost, ImmutableList.of(routerCfg)));
+    Throwable primary = thrown.getCause();
+    assertThat(primary.getSuppressed()).hasLength(1);
+    assertThat(ImmutableList.of(primary, primary.getSuppressed()[0]))
+        .containsExactly(err1, err2);
+    assertThat(tFilter1.closedCount.get()).isEqualTo(1);
+    assertThat(tFilter2.closedCount.get()).isEqualTo(1);
+    assertThat(sFilter1.isShutdown()).isTrue();
+    assertClusterResolutionResult(call1, cluster1);
+
+    // LDS 3 + resolver.shutdown(): all filters close and xdsClient is still returned to the pool.
+    xdsClient.deliverLdsUpdateWithFilters(vhost, ImmutableList.of(
+        throwCfg1,
+        new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
+        routerCfg));
+    ClientLifecycleFilter tFilter3 = throwProvider1.instances.get(1);
+    StatefulFilter sFilter2 = statefulProvider.getInstance(1);
+
+    RuntimeException shutdownErr = assertThrows(RuntimeException.class, () -> resolver.shutdown());
+    resolver = null;
+    assertThat(shutdownErr).isSameInstanceAs(err1);
+    assertThat(tFilter3.closedCount.get()).isEqualTo(1);
+    assertThat(sFilter2.isShutdown()).isTrue();
+    assertThat(xdsClientPoolFactory.xdsClientReturned).isTrue();
+  }
+
+  @Test
+  public void createFilters_overrideCompatibilityCheck() {
+    // Verify ExtAuthzFilter's distinct override class is recognized by provider identity.
+    FilterRegistry defaultRegistry = FilterRegistry.getDefaultRegistry();
+    ExtAuthzFilter.ExtAuthzFilterConfig extAuthzTop =
+        new ExtAuthzFilter.ExtAuthzFilterConfig(null);
+    ExtAuthzFilter.ExtAuthzFilterConfigOverride extAuthzOverride =
+        new ExtAuthzFilter.ExtAuthzFilterConfigOverride();
+    FaultConfig foreignFault = FaultConfig.create(null, null, null);
+    assertThat(Filter.isCompatibleOverride(extAuthzTop, extAuthzOverride, defaultRegistry))
+        .isTrue();
+    assertThat(Filter.isCompatibleOverride(extAuthzTop, foreignFault, defaultRegistry))
+        .isFalse();
+
+    String primaryTypeUrl = "type.googleapis.com/grpc.test.ClientMultiPrimary";
+    String overrideTypeUrl = "type.googleapis.com/grpc.test.ClientMultiOverride";
+    String foreignTypeUrl = "type.googleapis.com/grpc.test.ClientForeign";
+    ClientLifecycleFilterProvider multiProvider =
+        new ClientLifecycleFilterProvider(primaryTypeUrl, overrideTypeUrl);
+    ClientLifecycleFilterProvider foreignProvider =
+        new ClientLifecycleFilterProvider(foreignTypeUrl);
+
+    FilterRegistry registry = FilterRegistry.newRegistry()
+        .register(multiProvider, foreignProvider, ROUTER_FILTER_PROVIDER);
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+
+    FilterConfig vhostOverride = new DistinctClientOverrideConfig(overrideTypeUrl, "vhost-ov");
+    FilterConfig routeOverride = new DistinctClientOverrideConfig(overrideTypeUrl, "route-ov");
+    FilterConfig weightOverride = new DistinctClientOverrideConfig(overrideTypeUrl, "weight-ov");
+    FilterConfig foreignOverride = new ClientLifecycleFilterConfig(foreignTypeUrl, "foreign-ov");
+
+    Route routeVhostOnly = Route.forAction(
+        RouteMatch.withPathExactOnly("/svc/r1"),
+        RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
+        NO_FILTER_OVERRIDES);
+    Route routeCompatibleOverride = Route.forAction(
+        RouteMatch.withPathExactOnly("/svc/r2"),
+        RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
+        ImmutableMap.of("f1", routeOverride));
+    Route routeWeightedCompatible = Route.forAction(
+        RouteMatch.withPathExactOnly("/svc/r3"),
+        RouteAction.forWeightedClusters(
+            ImmutableList.of(
+                ClusterWeight.create(cluster1, 100, ImmutableMap.of("f1", weightOverride))),
+            NO_HASH_POLICIES, null, null, false),
+        ImmutableMap.of("f1", routeOverride));
+    Route routeWeightedForeign = Route.forAction(
+        RouteMatch.withPathExactOnly("/svc/r4"),
+        RouteAction.forWeightedClusters(
+            ImmutableList.of(
+                ClusterWeight.create(cluster1, 100, ImmutableMap.of("f1", foreignOverride))),
+            NO_HASH_POLICIES, null, null, false),
+        ImmutableMap.of("f1", routeOverride));
+
+    VirtualHost vhost = VirtualHost.create(
+        "vhost-compat",
+        ImmutableList.of(expectedLdsResourceName),
+        ImmutableList.of(
+            routeVhostOnly, routeCompatibleOverride, routeWeightedCompatible, routeWeightedForeign),
+        ImmutableMap.of("f1", vhostOverride));
+
+    xdsClient.deliverLdsUpdateWithFilters(vhost, ImmutableList.of(
+        new NamedFilterConfig("f1", new ClientLifecycleFilterConfig(primaryTypeUrl, "base")),
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+
+    assertThat(multiProvider.instances).hasSize(1);
+    ClientLifecycleFilter filter = multiProvider.instances.get(0);
+    assertThat(filter.seenBuildOverrides)
+        .containsExactly(vhostOverride, routeOverride, weightOverride, null).inOrder();
+    assertThat(filter.seenReqPayloadOverrides)
+        .containsExactly(vhostOverride, routeOverride, weightOverride, null).inOrder();
+    assertThat(filter.seenRespPayloadOverrides)
+        .containsExactly(vhostOverride, routeOverride, weightOverride, null).inOrder();
+  }
+
+  private static final class ClientLifecycleFilterConfig implements FilterConfig {
+    private final String typeUrl;
+    final String label;
+
+    ClientLifecycleFilterConfig(String typeUrl, String label) {
+      this.typeUrl = typeUrl;
+      this.label = label;
+    }
+
+    @Override
+    public String typeUrl() {
+      return typeUrl;
+    }
+  }
+
+  private static final class DistinctClientOverrideConfig implements FilterConfig {
+    private final String typeUrl;
+    private final String label;
+
+    DistinctClientOverrideConfig(String typeUrl, String label) {
+      this.typeUrl = typeUrl;
+      this.label = label;
+    }
+
+    @Override
+    public String typeUrl() {
+      return typeUrl;
+    }
+
+    @Override
+    public String toString() {
+      return "DistinctClientOverrideConfig{" + label + "}";
+    }
+  }
+
+  private static final class ClientLifecycleFilter implements Filter {
+    final AtomicInteger closedCount = new AtomicInteger();
+    final List<FilterConfig> seenBuildOverrides = new ArrayList<>();
+    final List<FilterConfig> seenReqPayloadOverrides = new ArrayList<>();
+    final List<FilterConfig> seenRespPayloadOverrides = new ArrayList<>();
+    private final ClientLifecycleFilterProvider provider;
+
+    ClientLifecycleFilter(ClientLifecycleFilterProvider provider) {
+      this.provider = provider;
+    }
+
+    @Nullable
+    @Override
+    public ClientInterceptor buildClientInterceptor(
+        FilterConfig config,
+        @Nullable FilterConfig overrideConfig,
+        ScheduledExecutorService scheduler) {
+      if (provider.throwOnOverrideLabel != null
+          && overrideConfig instanceof ClientLifecycleFilterConfig
+          && provider.throwOnOverrideLabel.equals(
+              ((ClientLifecycleFilterConfig) overrideConfig).label)) {
+        throw provider.buildException;
+      }
+      seenBuildOverrides.add(overrideConfig);
+      return new ClientInterceptor() {
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+            MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+          return next.newCall(method, callOptions);
+        }
+      };
+    }
+
+    @Override
+    public boolean requiresRequestPayloadAccess(
+        FilterConfig config, @Nullable FilterConfig overrideConfig) {
+      seenReqPayloadOverrides.add(overrideConfig);
+      return false;
+    }
+
+    @Override
+    public boolean requiresResponsePayloadAccess(
+        FilterConfig config, @Nullable FilterConfig overrideConfig) {
+      seenRespPayloadOverrides.add(overrideConfig);
+      return false;
+    }
+
+    @Override
+    public void close() {
+      closedCount.incrementAndGet();
+      if (provider.onClose != null) {
+        provider.onClose.accept(this);
+      }
+    }
+  }
+
+  private static final class ClientLifecycleFilterProvider implements Filter.Provider {
+    private final String[] typeUrls;
+    final List<ClientLifecycleFilter> instances = new ArrayList<>();
+    @Nullable RuntimeException throwOnNewInstance;
+    @Nullable String throwOnOverrideLabel;
+    @Nullable RuntimeException buildException;
+    @Nullable Consumer<ClientLifecycleFilter> onClose;
+
+    ClientLifecycleFilterProvider(String... typeUrls) {
+      this.typeUrls = typeUrls;
+    }
+
+    @Override
+    public String[] typeUrls() {
+      return typeUrls;
+    }
+
+    @Override
+    public boolean isClientFilter() {
+      return true;
+    }
+
+    @Override
+    public Filter newInstance(FilterContext context) {
+      if (throwOnNewInstance != null) {
+        throw throwOnNewInstance;
+      }
+      ClientLifecycleFilter filter = new ClientLifecycleFilter(this);
+      instances.add(filter);
+      return filter;
+    }
+
+    @Override
+    public io.grpc.xds.ConfigOrError<ClientLifecycleFilterConfig> parseFilterConfig(
+        Message rawProtoMessage, FilterConfigParseContext context) {
+      return io.grpc.xds.ConfigOrError.fromConfig(
+          new ClientLifecycleFilterConfig(typeUrls[0], "parsed"));
+    }
+
+    @Override
+    public io.grpc.xds.ConfigOrError<ClientLifecycleFilterConfig> parseFilterConfigOverride(
+        Message rawProtoMessage, FilterConfigParseContext context) {
+      return io.grpc.xds.ConfigOrError.fromConfig(
+          new ClientLifecycleFilterConfig(typeUrls[0], "parsed-override"));
+    }
+  }
+
   private StatefulFilter.Provider filterStateTestSetupResolver() {
     return filterStateTestSetupResolver(false, false);
   }
@@ -2531,6 +3029,7 @@ public class XdsNameResolverTest {
     Set<String> targets = new HashSet<>();
     XdsClient xdsClient = new FakeXdsClient();
     ChannelConfigurator savedChannelConfigurator;
+    boolean xdsClientReturned;
 
     @Override
     @Nullable
@@ -2550,6 +3049,7 @@ public class XdsNameResolverTest {
 
         @Override
         public XdsClient returnObject(Object object) {
+          xdsClientReturned = true;
           return null;
         }
       };
@@ -2569,6 +3069,7 @@ public class XdsNameResolverTest {
 
         @Override
         public XdsClient returnObject(Object object) {
+          xdsClientReturned = true;
           return null;
         }
       };

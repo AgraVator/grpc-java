@@ -52,6 +52,7 @@ import io.grpc.xds.EnvoyServerProtoData.FilterChain;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
+import io.grpc.xds.Filter.StagedFilters;
 import io.grpc.xds.FilterChainMatchingProtocolNegotiators.FilterChainMatchingHandler.FilterChainSelector;
 import io.grpc.xds.ThreadSafeRandom.ThreadSafeRandomImpl;
 import io.grpc.xds.VirtualHost.Route;
@@ -66,6 +67,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -130,10 +132,10 @@ final class XdsServerWrapper extends Server {
   // Must be accessed in syncContext.
   // Filter instances are unique per Server, per FilterChain, and per filter's name+typeUrl.
   // FilterChain.name -> <NamedFilterConfig.filterStateKey -> filter_instance>.
-  private final HashMap<String, HashMap<String, Filter>> activeFilters = new HashMap<>();
+  private final Map<String, Map<String, Filter>> activeFilters = new HashMap<>();
   // Default filter chain Filter instances are unique per Server, and per filter's name+typeUrl.
   // NamedFilterConfig.filterStateKey -> filter_instance.
-  private final HashMap<String, Filter> activeFiltersDefaultChain = new HashMap<>();
+  private final Map<String, Filter> activeFiltersDefaultChain = new HashMap<>();
 
   private final ChannelConfigurator channelConfigurator;
 
@@ -290,18 +292,21 @@ final class XdsServerWrapper extends Server {
   // Must run in SynchronizationContext
   private void internalShutdown() {
     logger.log(Level.FINER, "Shutting down XdsServerWrapper");
-    if (discoveryState != null) {
-      discoveryState.shutdown();
+    try {
+      if (discoveryState != null) {
+        discoveryState.shutdown();
+      }
+    } finally {
+      if (xdsClient != null) {
+        xdsClient = xdsClientPool.returnObject(xdsClient);
+      }
+      if (restartTimer != null) {
+        restartTimer.cancel();
+      }
+      timeServicePool.returnObject(timeService);
+      isServing = false;
+      internalTerminationLatch.countDown();
     }
-    if (xdsClient != null) {
-      xdsClient = xdsClientPool.returnObject(xdsClient);
-    }
-    if (restartTimer != null) {
-      restartTimer.cancel();
-    }
-    timeServicePool.returnObject(timeService);
-    isServing = false;
-    internalTerminationLatch.countDown();
   }
 
   @Override
@@ -395,6 +400,21 @@ final class XdsServerWrapper extends Server {
     }
   }
 
+  private static final class SavedRdsChain {
+    final FilterChain filterChain;
+    final AtomicReference<ServerRoutingConfig> routingConfigRef;
+    final boolean isDefaultChain;
+
+    SavedRdsChain(
+        FilterChain filterChain,
+        AtomicReference<ServerRoutingConfig> routingConfigRef,
+        boolean isDefaultChain) {
+      this.filterChain = filterChain;
+      this.routingConfigRef = routingConfigRef;
+      this.isDefaultChain = isDefaultChain;
+    }
+  }
+
   private final class DiscoveryState implements ResourceWatcher<LdsUpdate> {
     private final String resourceName;
     // RDS resource name is the key.
@@ -406,9 +426,9 @@ final class XdsServerWrapper extends Server {
     // Most recently discovered default filter chain.
     @Nullable
     private FilterChain defaultFilterChain;
+    private boolean selectorNeedsUpdate;
     private boolean stopped;
-    private final Map<FilterChain, AtomicReference<ServerRoutingConfig>> savedRdsRoutingConfigRef 
-        = new HashMap<>();
+    private List<SavedRdsChain> savedRdsChains = new ArrayList<>();
     private final ServerInterceptor noopInterceptor = new ServerInterceptor() {
       @Override
       public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
@@ -457,15 +477,15 @@ final class XdsServerWrapper extends Server {
         return;
       }
 
-      if (!pendingRds.isEmpty()) {
-        // filter chain state has not yet been applied to filterChainSelectorManager and there
+      if (selectorNeedsUpdate) {
+        // Previous LDS filter chains were not yet applied to filterChainSelectorManager.
         releaseSuppliersInFlight();
         pendingRds.clear();
       }
 
       filterChains = ldsUpdate.listener().filterChains();
       defaultFilterChain = ldsUpdate.listener().defaultFilterChain();
-      updateActiveFilters();
+      selectorNeedsUpdate = true;
 
       List<FilterChain> allFilterChains = filterChains;
       if (defaultFilterChain != null) {
@@ -538,36 +558,75 @@ final class XdsServerWrapper extends Server {
       cleanUpRouteDiscoveryStates();
       logger.log(Level.FINE, "Stop watching LDS resource {0}", resourceName);
       xdsClient.cancelXdsResourceWatch(XdsListenerResource.getInstance(), resourceName, this);
-      shutdownActiveFilters();
       List<SslContextProviderSupplier> toRelease = getSuppliersInUse();
       filterChainSelectorManager.updateSelector(FilterChainSelector.NO_FILTER_CHAIN);
-      for (SslContextProviderSupplier s: toRelease) {
+      List<Filter> filtersToClose = drainActiveFilters();
+      for (SslContextProviderSupplier s : toRelease) {
         s.close();
       }
-      releaseSuppliersInFlight();
+      if (selectorNeedsUpdate) {
+        releaseSuppliersInFlight();
+        selectorNeedsUpdate = false;
+      }
+      Filter.closeAll(filtersToClose);
     }
 
     private void updateSelector() {
-      // This is regenerated in generateRoutingConfig() calls below.
-      savedRdsRoutingConfigRef.clear();
+      Map<String, Map<String, Filter>> nextActiveFilters = new HashMap<>();
+      Map<String, Filter> nextActiveFiltersDefaultChain = new HashMap<>();
+      List<SavedRdsChain> nextSavedRdsChains = new ArrayList<>();
+      List<Filter> newlyCreated = new ArrayList<>();
+      List<Filter> toClose = new ArrayList<>();
+      FilterChainSelector selector;
 
-      // Prepare server routing config map.
-      ImmutableMap.Builder<FilterChain, AtomicReference<ServerRoutingConfig>> routingConfigs =
-          ImmutableMap.builder();
-      for (FilterChain filterChain: filterChains) {
-        HashMap<String, Filter> chainFilters = activeFilters.get(filterChain.name());
-        routingConfigs.put(filterChain, generateRoutingConfig(filterChain, chainFilters));
+      try {
+        // Prepare server routing config map.
+        ImmutableMap.Builder<FilterChain, AtomicReference<ServerRoutingConfig>> routingConfigs =
+            ImmutableMap.builder();
+        for (FilterChain filterChain : filterChains) {
+          Map<String, Filter> currentChainFilters =
+              activeFilters.getOrDefault(filterChain.name(), Collections.emptyMap());
+          StagedFilters staged = stageChainFilters(
+              currentChainFilters, filterChain.httpConnectionManager().httpFilterConfigs());
+          newlyCreated.addAll(staged.newlyCreated);
+          toClose.addAll(staged.toClose);
+          nextActiveFilters.put(filterChain.name(), staged.next);
+          routingConfigs.put(
+              filterChain,
+              generateRoutingConfig(
+                  filterChain, staged.next, /* isDefaultChain= */ false, nextSavedRdsChains));
+        }
+
+        // Prepare the new selector.
+        if (defaultFilterChain != null) {
+          StagedFilters stagedDefault = stageChainFilters(
+              activeFiltersDefaultChain,
+              defaultFilterChain.httpConnectionManager().httpFilterConfigs());
+          newlyCreated.addAll(stagedDefault.newlyCreated);
+          toClose.addAll(stagedDefault.toClose);
+          nextActiveFiltersDefaultChain = stagedDefault.next;
+          selector = new FilterChainSelector(
+              routingConfigs.buildOrThrow(),
+              defaultFilterChain.sslContextProviderSupplier(),
+              generateRoutingConfig(
+                  defaultFilterChain,
+                  stagedDefault.next,
+                  /* isDefaultChain= */ true,
+                  nextSavedRdsChains));
+        } else {
+          toClose.addAll(activeFiltersDefaultChain.values());
+          selector = new FilterChainSelector(routingConfigs.buildOrThrow());
+        }
+      } catch (Throwable t) {
+        Filter.closeAllAddingSuppressed(newlyCreated, t);
+        throw t;
       }
 
-      // Prepare the new selector.
-      FilterChainSelector selector;
-      if (defaultFilterChain != null) {
-        selector = new FilterChainSelector(
-            routingConfigs.build(),
-            defaultFilterChain.sslContextProviderSupplier(),
-            generateRoutingConfig(defaultFilterChain, activeFiltersDefaultChain));
-      } else {
-        selector = new FilterChainSelector(routingConfigs.build());
+      // Collect filters from chains missing from the new LDS.
+      for (Map.Entry<String, Map<String, Filter>> entry : activeFilters.entrySet()) {
+        if (!nextActiveFilters.containsKey(entry.getKey())) {
+          toClose.addAll(entry.getValue().values());
+        }
       }
 
       // Prepare the list of current selector's resources to close later.
@@ -576,83 +635,54 @@ final class XdsServerWrapper extends Server {
       // Swap the selectors, initiate a graceful shutdown of the old one.
       logger.log(Level.FINEST, "Updating selector {0}", selector);
       filterChainSelectorManager.updateSelector(selector);
+      selectorNeedsUpdate = false;
 
-      // Release old resources.
-      for (SslContextProviderSupplier supplier: oldSslSuppliers) {
+      // Commit staged filter maps and RDS chains after selector publication.
+      activeFilters.clear();
+      activeFilters.putAll(nextActiveFilters);
+      activeFiltersDefaultChain.clear();
+      activeFiltersDefaultChain.putAll(nextActiveFiltersDefaultChain);
+      savedRdsChains = nextSavedRdsChains;
+
+      // Release old resources post-swap.
+      for (SslContextProviderSupplier supplier : oldSslSuppliers) {
         supplier.close();
       }
-
-      // Now that we have valid Transport Socket config, we can start/restart listening on a port.
-      startDelegateServer();
+      try {
+        Filter.closeAll(toClose);
+      } finally {
+        // Now that we have valid Transport Socket config, we can start/restart listening on a port.
+        startDelegateServer();
+      }
     }
 
     // called in syncContext
-    private void updateActiveFilters() {
-      Set<String> removedChains = new HashSet<>(activeFilters.keySet());
-      for (FilterChain filterChain: filterChains) {
-        removedChains.remove(filterChain.name());
-        updateActiveFiltersForChain(
-            activeFilters.computeIfAbsent(filterChain.name(), k -> new HashMap<>()),
-            filterChain.httpConnectionManager().httpFilterConfigs());
-      }
-
-      // Shutdown all filters of chains missing from the LDS.
-      for (String chainToShutdown : removedChains) {
-        HashMap<String, Filter> filtersToShutdown = activeFilters.get(chainToShutdown);
-        checkNotNull(filtersToShutdown, "filtersToShutdown of chain %s", chainToShutdown);
-        updateActiveFiltersForChain(filtersToShutdown, null);
-        activeFilters.remove(chainToShutdown);
-      }
-
-      // Default chain.
-      ImmutableList<NamedFilterConfig> defaultChainConfigs = null;
-      if (defaultFilterChain != null) {
-        defaultChainConfigs = defaultFilterChain.httpConnectionManager().httpFilterConfigs();
-      }
-      updateActiveFiltersForChain(activeFiltersDefaultChain, defaultChainConfigs);
+    private StagedFilters stageChainFilters(
+        Map<String, Filter> currentChainFilters, @Nullable List<NamedFilterConfig> filterConfigs) {
+      return Filter.stageFilters(
+          currentChainFilters,
+          filterConfigs,
+          filterRegistry,
+          cfg -> FilterContext.create(cfg.name, new MetricRecorder() {}));
     }
 
     // called in syncContext
-    private void shutdownActiveFilters() {
-      for (HashMap<String, Filter> chainFilters : activeFilters.values()) {
-        checkNotNull(chainFilters, "chainFilters");
-        updateActiveFiltersForChain(chainFilters, null);
+    private List<Filter> drainActiveFilters() {
+      List<Filter> filtersToClose = new ArrayList<>();
+      for (Map<String, Filter> chainFilters : activeFilters.values()) {
+        filtersToClose.addAll(chainFilters.values());
       }
       activeFilters.clear();
-      updateActiveFiltersForChain(activeFiltersDefaultChain, null);
-    }
-
-    // called in syncContext
-    private void updateActiveFiltersForChain(
-        Map<String, Filter> chainFilters, @Nullable List<NamedFilterConfig> filterConfigs) {
-      if (filterConfigs == null) {
-        filterConfigs = ImmutableList.of();
-      }
-
-      Set<String> filtersToShutdown = new HashSet<>(chainFilters.keySet());
-      for (NamedFilterConfig namedFilter : filterConfigs) {
-        String typeUrl = namedFilter.filterConfig.typeUrl();
-        String filterKey = namedFilter.filterStateKey();
-
-        Filter.Provider provider = filterRegistry.get(typeUrl);
-        checkNotNull(provider, "provider %s", typeUrl);
-        Filter filter = chainFilters.computeIfAbsent(
-            filterKey, k -> provider.newInstance(
-                FilterContext.create(namedFilter.name, new MetricRecorder() {})));
-        checkNotNull(filter, "filter %s", filterKey);
-        filtersToShutdown.remove(filterKey);
-      }
-
-      // Shutdown filters not present in current HCM.
-      for (String filterKey : filtersToShutdown) {
-        Filter filterToShutdown = chainFilters.remove(filterKey);
-        checkNotNull(filterToShutdown, "filterToShutdown %s", filterKey);
-        filterToShutdown.close();
-      }
+      filtersToClose.addAll(activeFiltersDefaultChain.values());
+      activeFiltersDefaultChain.clear();
+      return filtersToClose;
     }
 
     private AtomicReference<ServerRoutingConfig> generateRoutingConfig(
-        FilterChain filterChain, Map<String, Filter> chainFilters) {
+        FilterChain filterChain,
+        Map<String, Filter> chainFilters,
+        boolean isDefaultChain,
+        List<SavedRdsChain> nextSavedRdsChains) {
       HttpConnectionManager hcm = filterChain.httpConnectionManager();
       ServerRoutingConfig routingConfig;
 
@@ -676,7 +706,7 @@ final class XdsServerWrapper extends Server {
         routingConfig = ServerRoutingConfig.FAILING_ROUTING_CONFIG;
       }
       AtomicReference<ServerRoutingConfig> routingConfigRef = new AtomicReference<>(routingConfig);
-      savedRdsRoutingConfigRef.put(filterChain, routingConfigRef);
+      nextSavedRdsChains.add(new SavedRdsChain(filterChain, routingConfigRef, isDefaultChain));
       return routingConfigRef;
     }
 
@@ -698,18 +728,15 @@ final class XdsServerWrapper extends Server {
             continue;
           }
 
-          // Override vhost filter configs with more specific per-route configs.
-          Map<String, FilterConfig> perRouteOverrides = ImmutableMap.<String, FilterConfig>builder()
-              .putAll(virtualHost.filterConfigOverrides())
-              .putAll(route.filterConfigOverrides())
-              .buildKeepingLast();
-
           // Interceptors for this vhost/route combo.
           List<ServerInterceptor> interceptors = new ArrayList<>(filterConfigs.size());
           for (NamedFilterConfig namedFilter : filterConfigs) {
             String name = namedFilter.name;
             FilterConfig config = namedFilter.filterConfig;
-            FilterConfig overrideConfig = perRouteOverrides.get(name);
+            FilterConfig overrideConfig = Filter.lookupOverride(name, virtualHost, route, null);
+            if (!Filter.isCompatibleOverride(config, overrideConfig, filterRegistry)) {
+              overrideConfig = null;
+            }
             String filterKey = namedFilter.filterStateKey();
 
             Filter filter = chainFilters.get(filterKey);
@@ -753,20 +780,24 @@ final class XdsServerWrapper extends Server {
 
     private void handleConfigNotFoundOrMismatch(StatusException exception) {
       cleanUpRouteDiscoveryStates();
-      shutdownActiveFilters();
       List<SslContextProviderSupplier> toRelease = getSuppliersInUse();
       filterChainSelectorManager.updateSelector(FilterChainSelector.NO_FILTER_CHAIN);
-      for (SslContextProviderSupplier s: toRelease) {
+      List<Filter> filtersToClose = drainActiveFilters();
+      for (SslContextProviderSupplier s : toRelease) {
         s.close();
       }
-      if (restartTimer != null) {
-        restartTimer.cancel();
+      try {
+        Filter.closeAll(filtersToClose);
+      } finally {
+        if (restartTimer != null) {
+          restartTimer.cancel();
+        }
+        if (!delegate.isShutdown()) {
+          delegate.shutdown();  // let in-progress calls finish
+        }
+        isServing = false;
+        listener.onNotServing(exception);
       }
-      if (!delegate.isShutdown()) {
-        delegate.shutdown();  // let in-progress calls finish
-      }
-      isServing = false;
-      listener.onNotServing(exception);
     }
 
     private void cleanUpRouteDiscoveryStates() {
@@ -777,7 +808,8 @@ final class XdsServerWrapper extends Server {
             rdsState);
       }
       routeDiscoveryStates.clear();
-      savedRdsRoutingConfigRef.clear();
+      pendingRds.clear();
+      savedRdsChains.clear();
     }
 
     private List<SslContextProviderSupplier> getSuppliersInUse() {
@@ -824,30 +856,35 @@ final class XdsServerWrapper extends Server {
       @Override
       public void onResourceChanged(final StatusOr<RdsUpdate> update) {
         syncContext.execute(() -> {
-          if (!routeDiscoveryStates.containsKey(resourceName)) {
+          if (routeDiscoveryStates.get(resourceName) != this) {
             return; // Watcher has been cancelled.
           }
 
+          ImmutableList<VirtualHost> nextVirtualHosts;
           if (update.hasValue()) {
             if (savedVirtualHosts == null && !isPending) {
               logger.log(Level.WARNING, "Received valid Rds {0} configuration.", resourceName);
             }
-            savedVirtualHosts = ImmutableList.copyOf(update.getValue().virtualHosts);
+            nextVirtualHosts = ImmutableList.copyOf(update.getValue().virtualHosts);
           } else {
             logger.log(Level.WARNING, "Rds {0} unavailable: {1}",
                 new Object[]{resourceName, update.getStatus()});
-            savedVirtualHosts = null;
+            nextVirtualHosts = null;
           }
           // In both cases, a change has occurred that requires a config update.
-          updateRdsRoutingConfig();
-          maybeUpdateSelector();
+          List<Filter> toClose = updateRdsRoutingConfig(nextVirtualHosts);
+          try {
+            Filter.closeAll(toClose);
+          } finally {
+            maybeUpdateSelector();
+          }
         });
       }
 
       @Override
       public void onAmbientError(final Status error) {
         syncContext.execute(() -> {
-          if (!routeDiscoveryStates.containsKey(resourceName)) {
+          if (routeDiscoveryStates.get(resourceName) != this) {
             return; // Watcher has been cancelled.
           }
           String description = error.getDescription() == null ? "" : error.getDescription() + " ";
@@ -861,27 +898,61 @@ final class XdsServerWrapper extends Server {
         });
       }
 
-      private void updateRdsRoutingConfig() {
-        for (FilterChain filterChain : savedRdsRoutingConfigRef.keySet()) {
-          HttpConnectionManager hcm = filterChain.httpConnectionManager();
-          if (!resourceName.equals(hcm.rdsName())) {
-            continue;
-          }
+      private List<Filter> updateRdsRoutingConfig(
+          @Nullable ImmutableList<VirtualHost> nextVirtualHosts) {
+        List<SavedRdsChain> matchingChains = new ArrayList<>();
+        List<StagedFilters> stagedList = new ArrayList<>();
+        List<ServerRoutingConfig> updatedConfigs = new ArrayList<>();
+        List<Filter> newlyCreated = new ArrayList<>();
+        List<Filter> toClose = new ArrayList<>();
 
-          ServerRoutingConfig updatedRoutingConfig;
-          if (savedVirtualHosts == null) {
-            updatedRoutingConfig = ServerRoutingConfig.FAILING_ROUTING_CONFIG;
-          } else {
-            HashMap<String, Filter> chainFilters = activeFilters.get(filterChain.name());
-            ImmutableMap<Route, ServerInterceptor> interceptors = generatePerRouteInterceptors(
-                hcm.httpFilterConfigs(), savedVirtualHosts, chainFilters);
-            updatedRoutingConfig = ServerRoutingConfig.create(savedVirtualHosts, interceptors);
-          }
+        try {
+          for (SavedRdsChain entry : savedRdsChains) {
+            HttpConnectionManager hcm = entry.filterChain.httpConnectionManager();
+            if (!resourceName.equals(hcm.rdsName())) {
+              continue;
+            }
 
-          logger.log(Level.FINEST, "Updating filter chain {0} rds routing config: {1}",
-              new Object[]{filterChain.name(), updatedRoutingConfig});
-          savedRdsRoutingConfigRef.get(filterChain).set(updatedRoutingConfig);
+            Map<String, Filter> currentChainFilters = entry.isDefaultChain
+                ? activeFiltersDefaultChain
+                : activeFilters.getOrDefault(entry.filterChain.name(), Collections.emptyMap());
+            StagedFilters staged = stageChainFilters(currentChainFilters, hcm.httpFilterConfigs());
+            newlyCreated.addAll(staged.newlyCreated);
+            toClose.addAll(staged.toClose);
+
+            ServerRoutingConfig updatedRoutingConfig;
+            if (nextVirtualHosts == null) {
+              updatedRoutingConfig = ServerRoutingConfig.FAILING_ROUTING_CONFIG;
+            } else {
+              ImmutableMap<Route, ServerInterceptor> interceptors = generatePerRouteInterceptors(
+                  hcm.httpFilterConfigs(), nextVirtualHosts, staged.next);
+              updatedRoutingConfig = ServerRoutingConfig.create(nextVirtualHosts, interceptors);
+            }
+            matchingChains.add(entry);
+            stagedList.add(staged);
+            updatedConfigs.add(updatedRoutingConfig);
+          }
+        } catch (Throwable t) {
+          Filter.closeAllAddingSuppressed(newlyCreated, t);
+          throw t;
         }
+
+        savedVirtualHosts = nextVirtualHosts;
+        for (int i = 0; i < matchingChains.size(); i++) {
+          SavedRdsChain entry = matchingChains.get(i);
+          StagedFilters staged = stagedList.get(i);
+          ServerRoutingConfig updatedRoutingConfig = updatedConfigs.get(i);
+          logger.log(Level.FINEST, "Updating filter chain {0} rds routing config: {1}",
+              new Object[]{entry.filterChain.name(), updatedRoutingConfig});
+          entry.routingConfigRef.set(updatedRoutingConfig);
+          if (entry.isDefaultChain) {
+            activeFiltersDefaultChain.clear();
+            activeFiltersDefaultChain.putAll(staged.next);
+          } else {
+            activeFilters.put(entry.filterChain.name(), staged.next);
+          }
+        }
+        return toClose;
       }
 
       // Update the selector to use the most recently updated configs only after all rds have been
@@ -889,8 +960,8 @@ final class XdsServerWrapper extends Server {
       // list atomic ref.
       private void maybeUpdateSelector() {
         isPending = false;
-        boolean isLastPending = pendingRds.remove(resourceName) && pendingRds.isEmpty();
-        if (isLastPending) {
+        pendingRds.remove(resourceName);
+        if (selectorNeedsUpdate && pendingRds.isEmpty()) {
           updateSelector();
         }
       }

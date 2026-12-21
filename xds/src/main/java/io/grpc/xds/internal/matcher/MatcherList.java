@@ -20,48 +20,50 @@ import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Predicate;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
-final class MatcherList extends UnifiedMatcher {
-  private final List<FieldMatcher> matchers;
-  @Nullable 
-  private final OnMatch onNoMatch;
+final class MatcherList<A> extends UnifiedMatcher<A> {
+  private final List<FieldMatcher<A>> matchers;
+  @Nullable
+  private final OnMatch<A> onNoMatch;
 
   MatcherList(Matcher.MatcherList proto, @Nullable Matcher.OnMatch onNoMatchProto,
-      Predicate<String> actionValidator) {
+      boolean allowKeepMatching, boolean allowEmptyMatcher,
+      Function<TypedExtensionConfig, A> actionParser) {
     if (proto.getMatchersCount() == 0) {
       throw new IllegalArgumentException("MatcherList must contain at least one FieldMatcher");
     }
     this.matchers = new ArrayList<>(proto.getMatchersCount());
     for (Matcher.MatcherList.FieldMatcher fm : proto.getMatchersList()) {
-      matchers.add(new FieldMatcher(fm, actionValidator));
+      matchers.add(
+          new FieldMatcher<>(fm, allowKeepMatching, allowEmptyMatcher, actionParser));
     }
     if (onNoMatchProto != null) {
-      this.onNoMatch = new OnMatch(onNoMatchProto, actionValidator);
+      this.onNoMatch = new OnMatch<>(
+          onNoMatchProto, allowKeepMatching, allowEmptyMatcher, actionParser);
     } else {
       this.onNoMatch = null;
     }
   }
 
   @Override
-  MatchResult match(MatchContext context) {
-    List<TypedExtensionConfig> accumulated = new ArrayList<>();
-    for (FieldMatcher matcher : matchers) {
+  public MatchResult<A> match(MatchContext context) {
+    List<A> accumulated = new ArrayList<>();
+    for (FieldMatcher<A> matcher : matchers) {
       if (matcher.matches(context)) {
-        MatchResult result = matcher.onMatch.evaluate(context);
+        MatchResult<A> result = matcher.onMatch.evaluate(context);
         accumulated.addAll(result.actions);
-        
+
         if (result.matched) {
-          if (!matcher.onMatch.keepMatching) {
-            return MatchResult.create(accumulated);
-          }
+          return MatchResult.create(accumulated);
         }
       }
     }
-    
+
     if (onNoMatch != null) {
-      MatchResult noMatchResult = onNoMatch.evaluate(context);
+      MatchResult<A> noMatchResult = onNoMatch.evaluate(context);
       accumulated.addAll(noMatchResult.actions);
       if (noMatchResult.matched) {
         return MatchResult.create(accumulated);
@@ -69,17 +71,29 @@ final class MatcherList extends UnifiedMatcher {
     }
     return MatchResult.noMatch(accumulated);
   }
-  
-  private static final class FieldMatcher {
-    private final PredicateEvaluator predicate;
-    private final OnMatch onMatch;
-    
-    FieldMatcher(Matcher.MatcherList.FieldMatcher proto, 
-        Predicate<String> actionValidator) {
-      this.predicate = PredicateEvaluator.fromProto(proto.getPredicate());
-      this.onMatch = new OnMatch(proto.getOnMatch(), actionValidator);
+
+  @Override
+  public void forEachAction(Consumer<A> actionConsumer) {
+    for (FieldMatcher<A> matcher : matchers) {
+      matcher.onMatch.forEachAction(actionConsumer);
     }
-    
+    if (onNoMatch != null) {
+      onNoMatch.forEachAction(actionConsumer);
+    }
+  }
+
+  private static final class FieldMatcher<A> {
+    private final PredicateEvaluator predicate;
+    private final OnMatch<A> onMatch;
+
+    FieldMatcher(Matcher.MatcherList.FieldMatcher proto,
+        boolean allowKeepMatching, boolean allowEmptyMatcher,
+        Function<TypedExtensionConfig, A> actionParser) {
+      this.predicate = PredicateEvaluator.fromProto(proto.getPredicate());
+      this.onMatch = new OnMatch<>(
+          proto.getOnMatch(), allowKeepMatching, allowEmptyMatcher, actionParser);
+    }
+
     boolean matches(MatchContext context) {
       return predicate.evaluate(context);
     }

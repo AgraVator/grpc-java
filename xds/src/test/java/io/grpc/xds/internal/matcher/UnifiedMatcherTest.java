@@ -17,6 +17,7 @@
 package io.grpc.xds.internal.matcher;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import com.github.xds.core.v3.TypedExtensionConfig;
@@ -60,7 +61,7 @@ public class UnifiedMatcherTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadataWith("h", "v"))
         .setPath("/test/path")
@@ -74,7 +75,7 @@ public class UnifiedMatcherTest {
     assertThat(context.getHost()).isEqualTo("test.host");
     assertThat(context.getMethod()).isEqualTo("GET");
     
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("action2");
   }
@@ -90,18 +91,18 @@ public class UnifiedMatcherTest {
         .setMatcherList(Matcher.MatcherList.newBuilder().addMatchers(fm1))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadataWith("h", "v"))
         .build();
     
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isFalse();
     assertThat(result.actions).isEmpty();
   }
 
   @Test
-  public void matcherTree_exactMatch_shouldNotFallBackToOnNoMatch_ifKeyFound() {
+  public void matcherTree_exactMatch_fallsBackToOnNoMatch_ifNestedNoMatch() {
     Matcher nestedNoMatch = Matcher.newBuilder()
         .build();
 
@@ -117,14 +118,15 @@ public class UnifiedMatcherTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("tree-no-match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadataWith("key", "found"))
         .build();
 
-    MatchResult result = matcher.match(context);
-    assertThat(result.matched).isFalse();
-    assertThat(result.actions).isEmpty();
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).hasSize(1);
+    assertThat(result.actions.get(0).getName()).isEqualTo("tree-no-match");
   }
 
   @Test
@@ -344,8 +346,8 @@ public class UnifiedMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match-action")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
-    MatchResult result = matcher.match(MatchContext.newBuilder().build());
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+    MatchResult<TypedExtensionConfig> result = matcher.match(MatchContext.newBuilder().build());
     
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();
@@ -359,8 +361,8 @@ public class UnifiedMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("action")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
-    List<TypedExtensionConfig> actions = 
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+    List<TypedExtensionConfig> actions =
         MatcherRunner.checkMatch(matcher, MatchContext.newBuilder().build());
     assertThat(actions).hasSize(1);
     assertThat(actions.get(0).getName()).isEqualTo("action");
@@ -370,8 +372,8 @@ public class UnifiedMatcherTest {
   public void matcherRunner_checkMatch_returnsNullOnNoMatch() {
     Matcher proto = Matcher.newBuilder()
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
-    List<TypedExtensionConfig> actions = 
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+    List<TypedExtensionConfig> actions =
         MatcherRunner.checkMatch(matcher, MatchContext.newBuilder().build());
     assertThat(actions).isNull();
   }
@@ -468,7 +470,7 @@ public class UnifiedMatcherTest {
             .addMatchers(fm2))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("h1", Metadata.ASCII_STRING_MARSHALLER), "v");
     metadata.put(Metadata.Key.of("h2", Metadata.ASCII_STRING_MARSHALLER), "v");
@@ -476,7 +478,7 @@ public class UnifiedMatcherTest {
         .setMetadata(metadata)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions).hasSize(2);
     assertThat(result.actions.get(0).getName()).isEqualTo("action1");
@@ -499,12 +501,12 @@ public class UnifiedMatcherTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadataWith("h1", "v"))
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     // onNoMatch IS executed because m1 had keepMatching=true and we reached end of list
     assertThat(result.actions).hasSize(2);
@@ -532,8 +534,8 @@ public class UnifiedMatcherTest {
         .setMetadata(metadataWith("h2", "v"))
         .build();
     
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
-    MatchResult result = matcher.match(context);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("action2");
@@ -563,8 +565,8 @@ public class UnifiedMatcherTest {
         .setMetadata(metadataWith("h", "v"))
         .build();
     
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
-    MatchResult result = matcher.match(context);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions).hasSize(2);
     assertThat(result.actions.get(0).getName()).isEqualTo("action1");
@@ -597,8 +599,8 @@ public class UnifiedMatcherTest {
         .setMetadata(metadata)
         .build();
     
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
-    MatchResult result = matcher.match(context);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("action2");
@@ -634,17 +636,118 @@ public class UnifiedMatcherTest {
             .addMatchers(fm1).addMatchers(fm2).addMatchers(fm3))
         .build();
         
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadataWith("h", "v"))
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions).hasSize(3);
     assertThat(result.actions.get(0).getName()).isEqualTo("a1");
     assertThat(result.actions.get(1).getName()).isEqualTo("a2");
     assertThat(result.actions.get(2).getName()).isEqualTo("a3");
+  }
+
+  @Test
+  public void absentInput_matchesNothingAndNotPredicateMatches() {
+    Matcher.MatcherList.Predicate exactEmpty = createHeaderMatchPredicate("x-missing", "");
+    Matcher.MatcherList.Predicate regexAll = Matcher.MatcherList.Predicate.newBuilder()
+        .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+            .setInput(exactEmpty.getSinglePredicate().getInput())
+            .setValueMatch(StringMatcher.newBuilder()
+                .setSafeRegex(RegexMatcher.newBuilder().setRegex(".*"))))
+        .build();
+    MatchContext emptyCtx = MatchContext.newBuilder().setMetadata(new Metadata()).build();
+
+    Matcher listMatcher = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(fieldMatcher(exactEmpty, action("matched", false)))
+            .addMatchers(fieldMatcher(regexAll, action("matched", false))))
+        .build();
+    assertThat(UnifiedMatcher.fromProto(listMatcher).match(emptyCtx).matched).isFalse();
+
+    Matcher notAbsent = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(fieldMatcher(
+                Matcher.MatcherList.Predicate.newBuilder().setNotMatcher(exactEmpty).build(),
+                action("matched", false))))
+        .build();
+    assertMatchNames(notAbsent, emptyCtx, true, "matched");
+  }
+
+  @Test
+  public void matcherList_onNoMatch_keepMatchingTrue_returnsNoMatchAndContinuesOuter() {
+    Matcher.MatcherList.Predicate pred = createHeaderMatchPredicate("h1", "v1");
+    Matcher innerList = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(fieldMatcher(pred, action("inner_rule", true))))
+        .setOnNoMatch(action("inner_on_no_match", true))
+        .build();
+    MatchContext ctx = MatchContext.newBuilder().setMetadata(metadataWith("h1", "v1")).build();
+    assertMatchNames(innerList, ctx, false, "inner_rule", "inner_on_no_match");
+
+    Matcher outerList = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(fieldMatcher(pred, Matcher.OnMatch.newBuilder()
+                .setMatcher(innerList).build()))
+            .addMatchers(fieldMatcher(pred, action("outer_next", false))))
+        .build();
+    assertMatchNames(outerList, ctx, true, "inner_rule", "inner_on_no_match", "outer_next");
+  }
+
+  @Test
+  public void noOpMatcher_onNoMatch_keepMatchingTrue_returnsNoMatchAndContinuesOuter() {
+    MatchContext emptyCtx = MatchContext.newBuilder().build();
+    Matcher noOpLeaf = Matcher.newBuilder().setOnNoMatch(action("noop_action", true)).build();
+    assertMatchNames(noOpLeaf, emptyCtx, false, "noop_action");
+
+    Matcher noOpNested = Matcher.newBuilder()
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setMatcher(Matcher.newBuilder().setOnNoMatch(action("nested_action", false)))
+            .setKeepMatching(true))
+        .build();
+    assertMatchNames(noOpNested, emptyCtx, false, "nested_action");
+
+    Matcher outer = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(fieldMatcher(createHeaderMatchPredicate("h", "v"),
+                Matcher.OnMatch.newBuilder().setMatcher(noOpLeaf).build())))
+        .setOnNoMatch(action("outer_fallback", false))
+        .build();
+    assertMatchNames(outer, MatchContext.newBuilder().setMetadata(metadataWith("h", "v")).build(),
+        true, "noop_action", "outer_fallback");
+  }
+
+  @Test
+  public void matchContext_builderValidationAndDefaults() {
+    assertThrows(NullPointerException.class, () -> MatchContext.newBuilder().setMetadata(null));
+    MatchContext defaultCtx = MatchContext.newBuilder().setHost(null).build();
+    assertThat(defaultCtx.getMetadata()).isNotNull();
+    assertThat(defaultCtx.getMetadata().keys()).isEmpty();
+    assertThat(defaultCtx.getHost()).isNull();
+  }
+
+  private static Matcher.OnMatch action(String name, boolean keepMatching) {
+    return Matcher.OnMatch.newBuilder()
+        .setAction(TypedExtensionConfig.newBuilder().setName(name))
+        .setKeepMatching(keepMatching)
+        .build();
+  }
+
+  private static Matcher.MatcherList.FieldMatcher fieldMatcher(
+      Matcher.MatcherList.Predicate predicate, Matcher.OnMatch onMatch) {
+    return Matcher.MatcherList.FieldMatcher.newBuilder()
+        .setPredicate(predicate).setOnMatch(onMatch).build();
+  }
+
+  private static void assertMatchNames(
+      Matcher proto, MatchContext ctx, boolean matched, String... names) {
+    MatchResult<String> result = UnifiedMatcher
+        .fromProto(proto, /* strict= */ false, TypedExtensionConfig::getName)
+        .match(ctx);
+    assertThat(result.matched).isEqualTo(matched);
+    assertThat(result.actions).containsExactly((Object[]) names).inOrder();
   }
 
   private static Matcher.MatcherList.Predicate createHeaderMatchPredicate(

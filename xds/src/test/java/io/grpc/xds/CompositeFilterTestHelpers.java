@@ -17,15 +17,16 @@
 package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertWithMessage;
-import static org.mockito.Mockito.mock;
 
 import com.github.xds.type.matcher.v3.CelMatcher;
 import com.github.xds.type.matcher.v3.HttpAttributesCelMatchInput;
 import com.github.xds.type.matcher.v3.Matcher;
 import com.github.xds.type.matcher.v3.StringMatcher;
 import com.github.xds.type.v3.CelExpression;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.protobuf.Any;
 import com.google.protobuf.Message;
+import com.google.protobuf.util.Durations;
 import dev.cel.common.CelProtoAbstractSyntaxTree;
 import dev.cel.common.types.SimpleType;
 import dev.cel.compiler.CelCompiler;
@@ -35,37 +36,52 @@ import io.envoyproxy.envoy.config.core.v3.RuntimeFractionalPercent;
 import io.envoyproxy.envoy.config.core.v3.TypedExtensionConfig;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcher;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcherPerRoute;
+import io.envoyproxy.envoy.extensions.filters.common.fault.v3.FaultDelay;
 import io.envoyproxy.envoy.extensions.filters.common.matcher.action.v3.SkipFilter;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.Composite;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.ExecuteFilterAction;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.FilterChainConfiguration;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ProcessingMode;
+import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ProcessingMode.BodySendMode;
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.FaultAbort;
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.HTTPFault;
 import io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBAC;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.envoyproxy.envoy.type.v3.FractionalPercent;
 import io.grpc.Channel;
-import io.grpc.ManagedChannel;
+import io.grpc.ClientInterceptor;
 import io.grpc.Metadata;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.stub.StreamObserver;
+import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.testing.protobuf.SimpleRequest;
 import io.grpc.testing.protobuf.SimpleResponse;
 import io.grpc.testing.protobuf.SimpleServiceGrpc;
+import io.grpc.xds.CompositeFilter.CompositeFilterConfig;
+import io.grpc.xds.CompositeFilter.FilterDelegate;
+import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
+import io.grpc.xds.Filter.NamedFilterConfig;
+import io.grpc.xds.Filter.ServerBuildContext;
 import io.grpc.xds.client.Bootstrapper;
 import io.grpc.xds.client.EnvoyProtoData;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.junit.rules.ExternalResource;
 
@@ -115,10 +131,6 @@ final class CompositeFilterTestHelpers {
     protected void after() {
       scope.close();
     }
-  }
-
-  static FilterConfigParseContext parseContext() {
-    return parseContext(FilterRegistry.getDefaultRegistry());
   }
 
   static FilterConfigParseContext parseContext(FilterRegistry filterRegistry) {
@@ -172,7 +184,6 @@ final class CompositeFilterTestHelpers {
         .build();
   }
 
-  /** A matcher_list with the given field matchers and no on_no_match. */
   static Matcher matcherList(Matcher.MatcherList.FieldMatcher... fieldMatchers) {
     return matcherList(null, fieldMatchers);
   }
@@ -190,10 +201,7 @@ final class CompositeFilterTestHelpers {
     return matcher.build();
   }
 
-  /**
-   * A Matcher needs a matcher_list or matcher_tree (A106); this one's only field matcher keys on a
-   * header no RPC sends, so {@code onNoMatch} always runs.
-   */
+  /** A non-empty Matcher whose sole rule never matches, so {@code onNoMatch} always runs. */
   static Matcher matcherFallingThroughTo(Matcher.OnMatch onNoMatch) {
     return matcherList(onNoMatch, headerMatcher("x-never-sent", "never", skip()));
   }
@@ -230,7 +238,7 @@ final class CompositeFilterTestHelpers {
         .build();
   }
 
-  // --- Actions (A103) ---
+  // --- Actions & composite envelopes (A103) ---
 
   static Matcher.OnMatch action(String actionName, Any actionConfig) {
     return Matcher.OnMatch.newBuilder()
@@ -244,14 +252,12 @@ final class CompositeFilterTestHelpers {
     return action("skip", Any.pack(SkipFilter.getDefaultInstance()));
   }
 
-  /** An ExecuteFilterAction running one nested filter via typed_config. */
   static Matcher.OnMatch execute(String childName, Any childConfig) {
     return executeAction(ExecuteFilterAction.newBuilder()
         .setTypedConfig(child(childName, childConfig))
         .build());
   }
 
-  /** An ExecuteFilterAction running one nested filter with {@code sample_percent}. */
   static Matcher.OnMatch executeSampled(String childName, int percent, Any childConfig) {
     return executeAction(ExecuteFilterAction.newBuilder()
         .setTypedConfig(child(childName, childConfig))
@@ -259,25 +265,25 @@ final class CompositeFilterTestHelpers {
         .build());
   }
 
-  /** An ExecuteFilterAction running {@code children} in order via filter_chain. */
-  static Matcher.OnMatch executeChain(TypedExtensionConfig... children) {
-    FilterChainConfiguration.Builder chain = FilterChainConfiguration.newBuilder();
-    for (TypedExtensionConfig child : children) {
-      chain.addTypedConfig(child);
-    }
-    return executeAction(ExecuteFilterAction.newBuilder().setFilterChain(chain).build());
+  static Matcher.OnMatch executeSampledChain(int percent, TypedExtensionConfig... children) {
+    return executeChain(percent(percent), children);
   }
 
-  /** An ExecuteFilterAction running {@code children} in order with {@code sample_percent}. */
-  static Matcher.OnMatch executeSampledChain(int percent, TypedExtensionConfig... children) {
+  static Matcher.OnMatch executeChain(TypedExtensionConfig... children) {
+    return executeChain(null, children);
+  }
+
+  private static Matcher.OnMatch executeChain(
+      @Nullable FractionalPercent sample, TypedExtensionConfig... children) {
     FilterChainConfiguration.Builder chain = FilterChainConfiguration.newBuilder();
     for (TypedExtensionConfig child : children) {
       chain.addTypedConfig(child);
     }
-    return executeAction(ExecuteFilterAction.newBuilder()
-        .setFilterChain(chain)
-        .setSamplePercent(RuntimeFractionalPercent.newBuilder().setDefaultValue(percent(percent)))
-        .build());
+    ExecuteFilterAction.Builder builder = ExecuteFilterAction.newBuilder().setFilterChain(chain);
+    if (sample != null) {
+      builder.setSamplePercent(RuntimeFractionalPercent.newBuilder().setDefaultValue(sample));
+    }
+    return executeAction(builder.build());
   }
 
   static Matcher.OnMatch executeAction(ExecuteFilterAction executeFilterAction) {
@@ -288,23 +294,19 @@ final class CompositeFilterTestHelpers {
     return TypedExtensionConfig.newBuilder().setName(name).setTypedConfig(config).build();
   }
 
-  // --- Composite envelopes ---
+  static Any typeOnlyAny(String typeUrl) {
+    return Any.newBuilder().setTypeUrl(typeUrl).build();
+  }
 
-  static ExtensionWithMatcher extensionWithMatcher(@Nullable Matcher matcher) {
+  static Any compositeAny(@Nullable Matcher matcher) {
     ExtensionWithMatcher.Builder builder = ExtensionWithMatcher.newBuilder()
         .setExtensionConfig(child("composite", Any.pack(Composite.getDefaultInstance())));
     if (matcher != null) {
       builder.setXdsMatcher(matcher);
     }
-    return builder.build();
+    return Any.pack(builder.build());
   }
 
-  /** A top-level composite config; a null matcher makes it a passthrough. */
-  static Any compositeAny(@Nullable Matcher matcher) {
-    return Any.pack(extensionWithMatcher(matcher));
-  }
-
-  /** A top-level composite config whose matcher always selects {@code onMatch}. */
   static Any compositeAnyRunning(Matcher.OnMatch onMatch) {
     return compositeAny(matcherFallingThroughTo(onMatch));
   }
@@ -313,37 +315,26 @@ final class CompositeFilterTestHelpers {
     return Any.pack(ExtensionWithMatcherPerRoute.newBuilder().setXdsMatcher(matcher).build());
   }
 
-  /** A per-route composite override whose matcher always selects {@code onMatch}. */
   static Any perRouteAnyRunning(Matcher.OnMatch onMatch) {
     return perRouteAny(matcherFallingThroughTo(onMatch));
   }
 
-  /**
-   * Builds a chain of {@code depth} nested {@link ExtensionWithMatcher} composites (depths
-   * {@code 0..depth-1}) around {@code innermostAction}. Passing {@code depth = 8} produces the
-   * maximum valid nesting depth under A103; {@code depth = 9} exceeds {@code MAX_RECURSION_DEPTH}.
-   */
   static Any nestedCompositeAny(int depth, Matcher.OnMatch innermostAction) {
-    Matcher.OnMatch current = innermostAction;
-    for (int i = depth - 1; i >= 1; i--) {
-      current = execute("nested-" + i, compositeAnyRunning(current));
-    }
-    return compositeAnyRunning(current);
+    return compositeAnyRunning(wrapNested(depth, innermostAction));
   }
 
-  /**
-   * Same as {@link #nestedCompositeAny} but returns an {@link ExtensionWithMatcherPerRoute} as the
-   * outermost composite (total {@code depth} composite levels).
-   */
   static Any nestedPerRouteAny(int depth, Matcher.OnMatch innermostAction) {
-    Matcher.OnMatch current = innermostAction;
+    return perRouteAnyRunning(wrapNested(depth, innermostAction));
+  }
+
+  private static Matcher.OnMatch wrapNested(int depth, Matcher.OnMatch current) {
     for (int i = depth - 1; i >= 1; i--) {
       current = execute("nested-" + i, compositeAnyRunning(current));
     }
-    return perRouteAnyRunning(current);
+    return current;
   }
 
-  // --- Nested filter configs ---
+  // --- Nested filter configs & providers ---
 
   static FractionalPercent percent(int percent) {
     return FractionalPercent.newBuilder()
@@ -352,7 +343,6 @@ final class CompositeFilterTestHelpers {
         .build();
   }
 
-  /** FaultFilter config aborting every RPC with {@code code}. */
   static Any faultAbort(Status.Code code) {
     return Any.pack(HTTPFault.newBuilder()
         .setAbort(FaultAbort.newBuilder()
@@ -361,7 +351,14 @@ final class CompositeFilterTestHelpers {
         .build());
   }
 
-  /** RBAC ALLOW policy set with no policies: nothing matches, so every RPC is denied. */
+  static Any faultDelay(long millis) {
+    return Any.pack(HTTPFault.newBuilder()
+        .setDelay(FaultDelay.newBuilder()
+            .setFixedDelay(Durations.fromMillis(millis))
+            .setPercentage(percent(100)))
+        .build());
+  }
+
   static Any denyAllRbac() {
     return Any.pack(RBAC.newBuilder()
         .setRules(io.envoyproxy.envoy.config.rbac.v3.RBAC.newBuilder()
@@ -369,25 +366,26 @@ final class CompositeFilterTestHelpers {
         .build());
   }
 
-  /** Valid ExternalProcessor config with insecure credentials and the given processing mode. */
-  static Any extProcConfig(ProcessingMode processingMode) {
+  static Any extProcConfig(BodySendMode requestMode, BodySendMode responseMode) {
+    ProcessingMode.Builder mode = ProcessingMode.newBuilder()
+        .setRequestBodyMode(requestMode)
+        .setResponseBodyMode(responseMode);
+    if (responseMode != BodySendMode.NONE) {
+      mode.setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND);
+    }
     return Any.pack(ExternalProcessor.newBuilder()
         .setGrpcService(GrpcService.newBuilder()
             .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
                 .setTargetUri("dns:///localhost:8080")
                 .addChannelCredentialsPlugin(Any.newBuilder()
                     .setTypeUrl("type.googleapis.com/envoy.extensions.grpc_service."
-                        + "channel_credentials.insecure.v3.InsecureCredentials")
-                    .build())))
-        .setProcessingMode(processingMode)
+                        + "channel_credentials.insecure.v3.InsecureCredentials"))))
+        .setProcessingMode(mode)
         .build());
   }
 
-  /**
-   * Real {@link ExternalProcessorFilter.Provider} wrapper whose only test seam is stubbing
-   * {@link CachedChannelManager} so real Netty channels are never leaked.
-   */
-  static Filter.Provider stubbedChannelExtProcProvider() {
+  /** Real {@link ExternalProcessorFilter.Provider} backed by tracked in-process channels. */
+  static Filter.Provider stubbedChannelExtProcProvider(GrpcCleanupRule cleanup) {
     ExternalProcessorFilter.Provider delegate = new ExternalProcessorFilter.Provider();
     return new Filter.Provider() {
       @Override
@@ -407,8 +405,8 @@ final class CompositeFilterTestHelpers {
 
       @Override
       public ExternalProcessorFilter newInstance(FilterContext context) {
-        return new ExternalProcessorFilter(
-            context, new CachedChannelManager(cfg -> mock(ManagedChannel.class)));
+        return new ExternalProcessorFilter(context, new CachedChannelManager(cfg ->
+            cleanup.register(InProcessChannelBuilder.forName("unused").directExecutor().build())));
       }
 
       @Override
@@ -425,18 +423,124 @@ final class CompositeFilterTestHelpers {
     };
   }
 
-  /** A StatefulFilter child config (only the type URL is set). */
   static TypedExtensionConfig statefulChild(String name, String typeUrl) {
-    return child(name, Any.newBuilder().setTypeUrl(typeUrl).build());
+    return child(name, typeOnlyAny(typeUrl));
   }
 
-  /** An ExecuteFilterAction running the named StatefulFilters as a filter_chain, in order. */
   static Matcher.OnMatch executeStatefulChain(String... names) {
     TypedExtensionConfig[] children = new TypedExtensionConfig[names.length];
     for (int i = 0; i < names.length; i++) {
       children[i] = statefulChild(names[i], StatefulFilter.DEFAULT_TYPE_URL);
     }
     return executeChain(children);
+  }
+
+  static final class TestFilterConfig implements FilterConfig {
+    final String typeUrl;
+    final String label;
+
+    TestFilterConfig(String typeUrl, String label) {
+      this.typeUrl = typeUrl;
+      this.label = label;
+    }
+
+    @Override
+    public String typeUrl() {
+      return typeUrl;
+    }
+  }
+
+  static final class TestFilter implements Filter {
+    final String name;
+    final AtomicInteger closedCount = new AtomicInteger();
+    final List<FilterConfig> seenOverrides = new ArrayList<>();
+    private final TestFilterProvider provider;
+
+    TestFilter(String name, TestFilterProvider provider) {
+      this.name = name;
+      this.provider = provider;
+    }
+
+    @Nullable
+    @Override
+    public ClientInterceptor buildClientInterceptor(
+        FilterConfig config, @Nullable FilterConfig overrideConfig, ClientBuildContext context) {
+      provider.buildCalls.incrementAndGet();
+      seenOverrides.add(overrideConfig);
+      return provider.onClientBuild != null ? provider.onClientBuild.apply(this, context) : null;
+    }
+
+    @Nullable
+    @Override
+    public ServerInterceptor buildServerInterceptor(
+        FilterConfig config, @Nullable FilterConfig overrideConfig, ServerBuildContext context) {
+      provider.buildCalls.incrementAndGet();
+      seenOverrides.add(overrideConfig);
+      return provider.onServerBuild != null ? provider.onServerBuild.apply(this) : null;
+    }
+
+    @Override
+    public void close() {
+      closedCount.incrementAndGet();
+      if (provider.onClose != null) {
+        provider.onClose.accept(this);
+      }
+    }
+  }
+
+  static final class TestFilterProvider implements Filter.Provider {
+    final String typeUrl;
+    private final boolean client;
+    private final boolean server;
+    final List<TestFilter> instances = new ArrayList<>();
+    final AtomicInteger buildCalls = new AtomicInteger();
+    boolean failOnNewInstance;
+    @Nullable BiFunction<TestFilter, ClientBuildContext, ClientInterceptor> onClientBuild;
+    @Nullable Function<TestFilter, ServerInterceptor> onServerBuild;
+    @Nullable Consumer<TestFilter> onClose;
+
+    TestFilterProvider(String typeUrl, boolean client, boolean server) {
+      this.typeUrl = typeUrl;
+      this.client = client;
+      this.server = server;
+    }
+
+    @Override
+    public String[] typeUrls() {
+      return new String[] {typeUrl};
+    }
+
+    @Override
+    public boolean isClientFilter() {
+      return client;
+    }
+
+    @Override
+    public boolean isServerFilter() {
+      return server;
+    }
+
+    @Override
+    public Filter newInstance(FilterContext context) {
+      if (failOnNewInstance) {
+        throw new AssertionError("Unexpected newInstance for " + typeUrl);
+      }
+      TestFilter filter = new TestFilter(context.filterName(), this);
+      instances.add(filter);
+      return filter;
+    }
+
+    @Override
+    public ConfigOrError<TestFilterConfig> parseFilterConfig(
+        Message rawProtoMessage, FilterConfigParseContext context) {
+      return ConfigOrError.fromConfig(new TestFilterConfig(typeUrl, "parsed"));
+    }
+
+    @Override
+    public ConfigOrError<TestFilterConfig> parseFilterConfigOverride(
+        Message rawProtoMessage, FilterConfigParseContext context) {
+      return ConfigOrError.fromConfig(new TestFilterConfig(typeUrl, "override"));
+    }
   }
 
   // --- RPCs ---
@@ -450,7 +554,6 @@ final class CompositeFilterTestHelpers {
     return headers;
   }
 
-  /** Status of a unary RPC sent with {@code headers}. */
   static Status unaryStatus(Channel channel, Metadata headers) {
     try {
       SimpleServiceGrpc.newBlockingStub(channel)
@@ -461,6 +564,36 @@ final class CompositeFilterTestHelpers {
     } catch (StatusRuntimeException e) {
       return e.getStatus();
     }
+  }
+
+  static Status bidiEcho(Channel channel, @Nullable List<String> received, String... messages)
+      throws Exception {
+    SettableFuture<Status> done = SettableFuture.create();
+    StreamObserver<SimpleRequest> reqs = SimpleServiceGrpc.newStub(channel)
+        .withDeadlineAfter(10, TimeUnit.SECONDS)
+        .bidiStreamingRpc(new StreamObserver<SimpleResponse>() {
+          @Override
+          public void onNext(SimpleResponse value) {
+            if (received != null) {
+              received.add(value.getResponseMessage());
+            }
+          }
+
+          @Override
+          public void onError(Throwable t) {
+            done.set(Status.fromThrowable(t));
+          }
+
+          @Override
+          public void onCompleted() {
+            done.set(Status.OK);
+          }
+        });
+    for (String msg : messages) {
+      reqs.onNext(SimpleRequest.newBuilder().setRequestMessage(msg).build());
+    }
+    reqs.onCompleted();
+    return done.get(10, TimeUnit.SECONDS);
   }
 
   /** Backend that counts every call it receives and echoes request messages. */
@@ -506,19 +639,29 @@ final class CompositeFilterTestHelpers {
 
   // --- Parsing ---
 
-  static CompositeFilter.CompositeFilterConfig parseComposite(
-      FilterRegistry filterRegistry, Any config) {
-    ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
+  static CompositeFilterConfig parseComposite(FilterRegistry filterRegistry, Any config) {
+    ConfigOrError<CompositeFilterConfig> result =
         COMPOSITE_PROVIDER.parseFilterConfig(config, parseContext(filterRegistry));
     assertWithMessage("parse error").that(result.errorDetail).isNull();
     return result.config;
   }
 
-  static CompositeFilter.CompositeFilterConfig parseCompositeOverride(
-      FilterRegistry filterRegistry, Any config) {
-    ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
+  static CompositeFilterConfig parseCompositeOverride(FilterRegistry filterRegistry, Any config) {
+    ConfigOrError<CompositeFilterConfig> result =
         COMPOSITE_PROVIDER.parseFilterConfigOverride(config, parseContext(filterRegistry));
     assertWithMessage("parse error").that(result.errorDetail).isNull();
     return result.config;
+  }
+
+  static List<String> supportedDelegateKeys(CompositeFilterConfig config, boolean isServer) {
+    List<String> keys = new ArrayList<>();
+    for (FilterDelegate delegate : config.delegates) {
+      if (delegate.unsupportedError(isServer) == null) {
+        for (NamedFilterConfig named : delegate.configs) {
+          keys.add(named.filterStateKey());
+        }
+      }
+    }
+    return keys;
   }
 }

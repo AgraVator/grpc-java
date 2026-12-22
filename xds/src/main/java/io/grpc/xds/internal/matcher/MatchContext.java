@@ -40,19 +40,19 @@ public final class MatchContext {
   Metadata getMetadata() {
     return metadata;
   }
-
+  
   String getPath() {
     return path;
   }
-
+  
   String getHost() {
     return host;
   }
-
+  
   String getMethod() {
     return method;
   }
-
+  
   String getId() {
     return id;
   }

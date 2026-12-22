@@ -55,7 +55,6 @@ import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
-import io.grpc.xds.Filter.StagedFilters;
 import io.grpc.xds.RouteLookupServiceClusterSpecifierPlugin.RlsPluginConfig;
 import io.grpc.xds.ThreadSafeRandom.ThreadSafeRandomImpl;
 import io.grpc.xds.VirtualHost.Route;
@@ -88,6 +87,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -137,7 +137,7 @@ final class XdsNameResolver extends NameResolver {
   // Must be accessed in syncContext.
   // Filter instances are unique per channel, and per filter (name+typeUrl).
   // NamedFilterConfig.filterStateKey -> filter_instance.
-  private final Map<String, Filter> activeFilters = new HashMap<>();
+  private Map<String, Filter> activeFilters = new HashMap<>();
 
   private volatile RoutingConfig routingConfig;
   private Listener2 listener;
@@ -269,14 +269,11 @@ final class XdsNameResolver extends NameResolver {
   @Override
   public void shutdown() {
     logger.log(XdsLogLevel.INFO, "Shutdown");
-    try {
-      if (resolveState != null) {
-        resolveState.shutdown();
-      }
-    } finally {
-      if (xdsClient != null) {
-        xdsClient = xdsClientPool.returnObject(xdsClient);
-      }
+    if (resolveState != null) {
+      resolveState.shutdown();
+    }
+    if (xdsClient != null) {
+      xdsClient = xdsClientPool.returnObject(xdsClient);
     }
   }
 
@@ -677,9 +674,10 @@ final class XdsNameResolver extends NameResolver {
       }
       logger.log(XdsLogLevel.INFO, "Receive XDS resource update: {0}", updateOrStatus);
 
+      lastConfigOrStatus = updateOrStatus;
       if (!updateOrStatus.hasValue()) {
-        lastConfigOrStatus = updateOrStatus;
-        cleanUpRoutesAndCloseFilters(updateOrStatus.getStatus());
+        cleanUpRoutes(updateOrStatus.getStatus());
+        closeActiveFilters();
         return;
       }
 
@@ -688,8 +686,8 @@ final class XdsNameResolver extends NameResolver {
       HttpConnectionManager httpConnectionManager = update.getListener().httpConnectionManager();
       if (httpConnectionManager == null) {
         logger.log(XdsLogLevel.INFO, "API Listener: httpConnectionManager does not exist.");
-        lastConfigOrStatus = updateOrStatus;
-        cleanUpRoutesAndCloseFilters(updateOrStatus.getStatus());
+        cleanUpRoutes(updateOrStatus.getStatus());
+        closeActiveFilters();
         return;
       }
 
@@ -697,68 +695,42 @@ final class XdsNameResolver extends NameResolver {
       ImmutableList<NamedFilterConfig> filterConfigs = httpConnectionManager.httpFilterConfigs();
       long streamDurationNano = httpConnectionManager.httpMaxStreamDurationNano();
 
-      List<NamedFilterConfig> allFilterConfigs = Filter.collectAllFilterConfigs(
-          filterConfigs,
-          virtualHost != null ? Collections.singletonList(virtualHost) : null,
-          /* isServer= */ false,
-          filterRegistry);
-      StagedFilters staged = Filter.stageFilters(
-          activeFilters,
-          allFilterConfigs,
-          filterRegistry,
-          cfg -> FilterContext.create(cfg.name, nameResolverArgs.getMetricRecorder()));
-      updateRoutes(updateOrStatus, virtualHost, streamDurationNano, filterConfigs, staged);
+      Map<String, Filter> currentFilters = activeFilters;
+      Map<String, Filter> nextFilters = new HashMap<>();
+      Function<NamedFilterConfig, Filter> filterLookup = cfg -> Filter.getOrCreateFilter(
+          currentFilters, nextFilters, cfg, filterRegistry,
+          c -> FilterContext.create(c.name, nameResolverArgs.getMetricRecorder()));
+      if (filterConfigs != null) {
+        for (NamedFilterConfig namedFilter : filterConfigs) {
+          Filter unused = filterLookup.apply(namedFilter);
+        }
+      }
+      updateRoutes(update, virtualHost, streamDurationNano, filterConfigs, filterLookup);
+      activeFilters = nextFilters;
+      for (Map.Entry<String, Filter> entry : currentFilters.entrySet()) {
+        if (!nextFilters.containsKey(entry.getKey())) {
+          entry.getValue().close();
+        }
+      }
     }
 
     // called in syncContext
     private void closeActiveFilters() {
-      List<Filter> toClose = new ArrayList<>(activeFilters.values());
-      activeFilters.clear();
-      Filter.closeAll(toClose);
-    }
-
-    // called in syncContext
-    private void cleanUpRoutesAndCloseFilters(Status error) {
-      Throwable cleanupFailure = null;
-      try {
-        cleanUpRoutes(error);
-      } catch (Throwable t) {
-        cleanupFailure = t;
-        throw t;
-      } finally {
-        List<Filter> toClose = new ArrayList<>(activeFilters.values());
-        activeFilters.clear();
-        if (cleanupFailure != null) {
-          Filter.closeAllAddingSuppressed(toClose, cleanupFailure);
-        } else {
-          Filter.closeAll(toClose);
-        }
-      }
-    }
-
-    private void removeAndCloseClusterRef(String cluster, Throwable primary) {
-      ClusterRefState state = clusterRefs.remove(cluster);
-      if (state != null) {
-        try {
-          state.close();
-        } catch (Throwable closeErr) {
-          if (primary != closeErr) {
-            primary.addSuppressed(closeErr);
-          }
-        }
+      Map<String, Filter> oldFilters = activeFilters;
+      activeFilters = new HashMap<>();
+      for (Filter filter : oldFilters.values()) {
+        filter.close();
       }
     }
 
     private void updateRoutes(
-        StatusOr<XdsConfig> updateOrStatus,
+        XdsConfig xdsConfig,
         @Nullable VirtualHost virtualHost,
         long httpMaxStreamDurationNano,
         @Nullable List<NamedFilterConfig> filterConfigs,
-        StagedFilters staged) {
-      XdsConfig xdsConfig = updateOrStatus.getValue();
-      RoutingConfig nextRoutingConfig;
-      boolean shouldUpdateResult;
-      Set<String> deletedClusters;
+        Function<NamedFilterConfig, Filter> filterLookup) {
+      List<Route> routes = virtualHost.routes();
+      ImmutableList.Builder<RouteData> routesData = ImmutableList.builder();
 
       // Populate all clusters to which requests can be routed to through the virtual host.
       Set<String> clusters = new HashSet<>();
@@ -766,163 +738,120 @@ final class XdsNameResolver extends NameResolver {
       Map<String, String> clusterNameMap = new HashMap<>();
       // uniqueName -> pluginConfig
       Map<String, RlsPluginConfig> rlsPluginConfigMap = new HashMap<>();
-      List<String> incrementedClusters = new ArrayList<>();
-      List<String> insertedClusters = new ArrayList<>();
-      Map<String, ClusterRefState> replacedRlsClusters = new HashMap<>();
-      try {
-        List<Route> routes = virtualHost.routes();
-        ImmutableList.Builder<RouteData> routesData = ImmutableList.builder();
-
-        for (Route route : routes) {
-          RouteAction action = route.routeAction();
-          ConfigOrError parsedServiceConfig = null;
-          if (action != null) {
-            Long timeoutNanos = null;
-            if (enableTimeout) {
-              timeoutNanos = action.timeoutNano();
-              if (timeoutNanos == null) {
-                timeoutNanos = httpMaxStreamDurationNano;
-              }
-              if (timeoutNanos <= 0) {
-                timeoutNanos = null;
-              }
+      for (Route route : routes) {
+        RouteAction action = route.routeAction();
+        ConfigOrError parsedServiceConfig = null;
+        if (action != null) {
+          Long timeoutNanos = null;
+          if (enableTimeout) {
+            timeoutNanos = action.timeoutNano();
+            if (timeoutNanos == null) {
+              timeoutNanos = httpMaxStreamDurationNano;
             }
-            // These settings depend only on the routing snapshot, not on the individual RPC.
-            parsedServiceConfig = serviceConfigParser.parseServiceConfig(
-                generateServiceConfigWithMethodConfig(timeoutNanos, action.retryPolicy()));
+            if (timeoutNanos <= 0) {
+              timeoutNanos = null;
+            }
           }
-          String prefixedName;
-          if (action == null) {
-            routesData.add(new RouteData(route.routeMatch(), null, ImmutableList.of(), null));
-          } else if (action.cluster() != null) {
-            prefixedName = prefixedClusterName(action.cluster());
+          // These settings depend only on the routing snapshot, not on the individual RPC.
+          parsedServiceConfig = serviceConfigParser.parseServiceConfig(
+              generateServiceConfigWithMethodConfig(timeoutNanos, action.retryPolicy()));
+        }
+        String prefixedName;
+        if (action == null) {
+          routesData.add(new RouteData(route.routeMatch(), null, ImmutableList.of(), null));
+        } else if (action.cluster() != null) {
+          prefixedName = prefixedClusterName(action.cluster());
+          clusters.add(prefixedName);
+          clusterNameMap.put(prefixedName, action.cluster());
+          ClientInterceptor filters =
+              createFilters(filterConfigs, virtualHost, route, null, filterLookup);
+          routesData.add(new RouteData(route.routeMatch(), action, filters, parsedServiceConfig));
+        } else if (action.weightedClusters() != null) {
+          ImmutableList.Builder<ClientInterceptor> filterList = ImmutableList.builder();
+          for (ClusterWeight weightedCluster : action.weightedClusters()) {
+            prefixedName = prefixedClusterName(weightedCluster.name());
             clusters.add(prefixedName);
-            clusterNameMap.put(prefixedName, action.cluster());
-            ClientInterceptor filters =
-                createFilters(filterConfigs, virtualHost, route, null, staged.next);
-            routesData.add(new RouteData(route.routeMatch(), action, filters, parsedServiceConfig));
-          } else if (action.weightedClusters() != null) {
-            ImmutableList.Builder<ClientInterceptor> filterList = ImmutableList.builder();
-            for (ClusterWeight weightedCluster : action.weightedClusters()) {
-              prefixedName = prefixedClusterName(weightedCluster.name());
-              clusters.add(prefixedName);
-              clusterNameMap.put(prefixedName, weightedCluster.name());
-              filterList.add(
-                  createFilters(filterConfigs, virtualHost, route, weightedCluster, staged.next));
-            }
-            routesData.add(
-                new RouteData(route.routeMatch(), action, filterList.build(), parsedServiceConfig));
-          } else if (action.namedClusterSpecifierPluginConfig() != null) {
-            PluginConfig pluginConfig = action.namedClusterSpecifierPluginConfig().config();
-            if (pluginConfig instanceof RlsPluginConfig) {
-              prefixedName = prefixedClusterSpecifierPluginName(
-                  action.namedClusterSpecifierPluginConfig().name());
-              clusters.add(prefixedName);
-              rlsPluginConfigMap.put(prefixedName, (RlsPluginConfig) pluginConfig);
-            }
-            ClientInterceptor filters =
-                createFilters(filterConfigs, virtualHost, route, null, staged.next);
-            routesData.add(new RouteData(route.routeMatch(), action, filters, parsedServiceConfig));
-          } else {
-            // Discard route
+            clusterNameMap.put(prefixedName, weightedCluster.name());
+            filterList.add(
+                createFilters(filterConfigs, virtualHost, route, weightedCluster, filterLookup));
           }
-        }
-        nextRoutingConfig = new RoutingConfig(xdsConfig, routesData.build());
-
-        // Updates channel's load balancing config whenever the set of selectable clusters changes.
-        shouldUpdateResult = existingClusters == null;
-        Set<String> addedClusters =
-            existingClusters == null ? clusters : Sets.difference(clusters, existingClusters);
-        deletedClusters =
-            existingClusters == null
-                ? Collections.emptySet() : Sets.difference(existingClusters, clusters);
-        for (String cluster : addedClusters) {
-          if (clusterRefs.containsKey(cluster)) {
-            clusterRefs.get(cluster).refCount.incrementAndGet();
-            incrementedClusters.add(cluster);
-          } else {
-            if (clusterNameMap.containsKey(cluster)) {
-              assert cluster.startsWith("cluster:");
-              XdsConfig.Subscription subscription =
-                  xdsDependencyManager.subscribeToCluster(cluster.substring("cluster:".length()));
-              clusterRefs.put(
-                  cluster,
-                  ClusterRefState.forCluster(
-                      new AtomicInteger(1), clusterNameMap.get(cluster), subscription));
-              insertedClusters.add(cluster);
-            } else if (rlsPluginConfigMap.containsKey(cluster)) {
-              clusterRefs.put(
-                  cluster,
-                  ClusterRefState.forRlsPlugin(
-                      new AtomicInteger(1), rlsPluginConfigMap.get(cluster)));
-              insertedClusters.add(cluster);
-            }
-            shouldUpdateResult = true;
+          routesData.add(
+              new RouteData(route.routeMatch(), action, filterList.build(), parsedServiceConfig));
+        } else if (action.namedClusterSpecifierPluginConfig() != null) {
+          PluginConfig pluginConfig = action.namedClusterSpecifierPluginConfig().config();
+          if (pluginConfig instanceof RlsPluginConfig) {
+            prefixedName = prefixedClusterSpecifierPluginName(
+                action.namedClusterSpecifierPluginConfig().name());
+            clusters.add(prefixedName);
+            rlsPluginConfigMap.put(prefixedName, (RlsPluginConfig) pluginConfig);
           }
-        }
-        for (String cluster : clusters) {
-          RlsPluginConfig rlsPluginConfig = rlsPluginConfigMap.get(cluster);
-          ClusterRefState currentState = clusterRefs.get(cluster);
-          if (!Objects.equals(rlsPluginConfig, currentState.rlsPluginConfig)) {
-            replacedRlsClusters.put(cluster, currentState);
-            ClusterRefState newClusterRefState =
-                ClusterRefState.forRlsPlugin(currentState.refCount, rlsPluginConfig);
-            clusterRefs.put(cluster, newClusterRefState);
-            shouldUpdateResult = true;
-          }
-        }
-        // Update service config to include newly added clusters.
-        if (shouldUpdateResult && routingConfig != null) {
-          updateResolutionResult(xdsConfig);
-          shouldUpdateResult = false;
+          ClientInterceptor filters =
+              createFilters(filterConfigs, virtualHost, route, null, filterLookup);
+          routesData.add(new RouteData(route.routeMatch(), action, filters, parsedServiceConfig));
         } else {
-          // Need to update at least once
-          shouldUpdateResult = true;
+          // Discard route
         }
-      } catch (Throwable t) {
-        for (Map.Entry<String, ClusterRefState> entry : replacedRlsClusters.entrySet()) {
-          clusterRefs.put(entry.getKey(), entry.getValue());
-        }
-        for (String cluster : incrementedClusters) {
-          if (clusterRefs.get(cluster).refCount.decrementAndGet() == 0) {
-            removeAndCloseClusterRef(cluster, t);
-          }
-        }
-        for (String cluster : insertedClusters) {
-          removeAndCloseClusterRef(cluster, t);
-        }
-        Filter.closeAllAddingSuppressed(staged.newlyCreated, t);
-        throw t;
       }
 
+      // Updates channel's load balancing config whenever the set of selectable clusters changes.
+      boolean shouldUpdateResult = existingClusters == null;
+      Set<String> addedClusters =
+          existingClusters == null ? clusters : Sets.difference(clusters, existingClusters);
+      Set<String> deletedClusters =
+          existingClusters == null
+              ? Collections.emptySet() : Sets.difference(existingClusters, clusters);
+      existingClusters = clusters;
+      for (String cluster : addedClusters) {
+        if (clusterRefs.containsKey(cluster)) {
+          clusterRefs.get(cluster).refCount.incrementAndGet();
+        } else {
+          if (clusterNameMap.containsKey(cluster)) {
+            assert cluster.startsWith("cluster:");
+            XdsConfig.Subscription subscription =
+                xdsDependencyManager.subscribeToCluster(cluster.substring("cluster:".length()));
+            clusterRefs.put(
+                cluster,
+                ClusterRefState.forCluster(
+                    new AtomicInteger(1), clusterNameMap.get(cluster), subscription));
+          }
+          if (rlsPluginConfigMap.containsKey(cluster)) {
+            clusterRefs.put(
+                cluster,
+                ClusterRefState.forRlsPlugin(
+                    new AtomicInteger(1), rlsPluginConfigMap.get(cluster)));
+          }
+          shouldUpdateResult = true;
+        }
+      }
+      for (String cluster : clusters) {
+        RlsPluginConfig rlsPluginConfig = rlsPluginConfigMap.get(cluster);
+        if (!Objects.equals(rlsPluginConfig, clusterRefs.get(cluster).rlsPluginConfig)) {
+          ClusterRefState newClusterRefState =
+              ClusterRefState.forRlsPlugin(clusterRefs.get(cluster).refCount, rlsPluginConfig);
+          clusterRefs.put(cluster, newClusterRefState);
+          shouldUpdateResult = true;
+        }
+      }
+      // Update service config to include newly added clusters.
+      if (shouldUpdateResult && routingConfig != null) {
+        updateResolutionResult(xdsConfig);
+        shouldUpdateResult = false;
+      } else {
+        // Need to update at least once
+        shouldUpdateResult = true;
+      }
       // Make newly added clusters selectable by config selector and deleted clusters no longer
       // selectable.
-      lastConfigOrStatus = updateOrStatus;
-      existingClusters = clusters;
-      routingConfig = nextRoutingConfig;
-      activeFilters.clear();
-      activeFilters.putAll(staged.next);
-      Throwable postCommitFailure = null;
-      try {
-        for (String cluster : deletedClusters) {
-          int count = clusterRefs.get(cluster).refCount.decrementAndGet();
-          if (count == 0) {
-            clusterRefs.remove(cluster).close();
-            shouldUpdateResult = true;
-          }
+      routingConfig = new RoutingConfig(xdsConfig, routesData.build());
+      for (String cluster : deletedClusters) {
+        int count = clusterRefs.get(cluster).refCount.decrementAndGet();
+        if (count == 0) {
+          clusterRefs.remove(cluster).close();
+          shouldUpdateResult = true;
         }
-        if (shouldUpdateResult) {
-          updateResolutionResult(xdsConfig);
-        }
-      } catch (Throwable t) {
-        postCommitFailure = t;
-        throw t;
-      } finally {
-        if (postCommitFailure != null) {
-          Filter.closeAllAddingSuppressed(staged.toClose, postCommitFailure);
-        } else {
-          Filter.closeAll(staged.toClose);
-        }
+      }
+      if (shouldUpdateResult) {
+        updateResolutionResult(xdsConfig);
       }
     }
 
@@ -931,9 +860,16 @@ final class XdsNameResolver extends NameResolver {
         VirtualHost virtualHost,
         Route route,
         @Nullable ClusterWeight weightedCluster,
-        Map<String, Filter> stagedFilters) {
+        Function<NamedFilterConfig, Filter> filterLookup) {
       if (filterConfigs == null) {
         return Filter.NOOP_CLIENT_INTERCEPTOR;
+      }
+
+      Map<String, FilterConfig> selectedOverrideConfigs =
+          new HashMap<>(virtualHost.filterConfigOverrides());
+      selectedOverrideConfigs.putAll(route.filterConfigOverrides());
+      if (weightedCluster != null) {
+        selectedOverrideConfigs.putAll(weightedCluster.filterConfigOverrides());
       }
 
       boolean anyFilterRequiresRequestPayload = false;
@@ -942,26 +878,16 @@ final class XdsNameResolver extends NameResolver {
       for (NamedFilterConfig namedFilter : filterConfigs) {
         String name = namedFilter.name;
         FilterConfig config = namedFilter.filterConfig;
-        FilterConfig overrideConfig =
-            Filter.lookupOverride(name, virtualHost, route, weightedCluster);
-        if (!Filter.isCompatibleOverride(config, overrideConfig, filterRegistry)) {
-          overrideConfig = null;
-        }
-        String filterKey = namedFilter.filterStateKey();
+        FilterConfig overrideConfig = selectedOverrideConfigs.get(name);
+        Filter filter = filterLookup.apply(namedFilter);
+        ClientBuildContext buildContext = new ClientBuildContext(scheduler, filterLookup);
+        ClientInterceptor interceptor =
+            filter.buildClientInterceptor(config, overrideConfig, buildContext);
 
-        Filter filter = stagedFilters.get(filterKey);
-        checkNotNull(filter, "stagedFilters.get(%s)", filterKey);
-        ClientBuildContext buildContext = new ClientBuildContext(scheduler, stagedFilters);
-        ClientInterceptor interceptor;
-        try {
-          interceptor = filter.buildClientInterceptor(config, overrideConfig, buildContext);
-          if (interceptor != null) {
-            filterInterceptors.add(interceptor);
-            anyFilterRequiresRequestPayload |= buildContext.requiresRequestPayloadAccess();
-            anyFilterRequiresResponsePayload |= buildContext.requiresResponsePayloadAccess();
-          }
-        } finally {
-          buildContext.invalidate();
+        if (interceptor != null) {
+          filterInterceptors.add(interceptor);
+          anyFilterRequiresRequestPayload |= buildContext.requiresRequestPayloadAccess();
+          anyFilterRequiresResponsePayload |= buildContext.requiresResponsePayloadAccess();
         }
       }
 

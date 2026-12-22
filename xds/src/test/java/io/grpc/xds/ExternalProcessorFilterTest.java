@@ -17,7 +17,6 @@
 package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
-import static org.mockito.Mockito.mock;
 
 import com.google.protobuf.Any;
 import io.envoyproxy.envoy.config.core.v3.GrpcService;
@@ -25,11 +24,11 @@ import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ExtProcOverrides;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ProcessingMode;
-import io.grpc.ManagedChannel;
 import io.grpc.MetricRecorder;
 import io.grpc.NameResolver;
 import io.grpc.NameResolverProvider;
 import io.grpc.NameResolverRegistry;
+import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.internal.FakeClock;
 import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.xds.ExternalProcessorFilter.ExternalProcessorFilterConfig;
@@ -350,10 +349,21 @@ public class ExternalProcessorFilterTest {
     assertThat(result.errorDetail).contains("Invalid proto:");
   }
 
-  private ExternalProcessorFilter createFilterWithStubbedChannelManager() {
-    return new ExternalProcessorFilter(
+  private void assertPayloadAccess(
+      ExternalProcessorFilterConfig config,
+      ExternalProcessorFilterOverrideConfig overrideConfig,
+      boolean expectedReq,
+      boolean expectedResp) {
+    try (ExternalProcessorFilter filter = new ExternalProcessorFilter(
         Filter.FilterContext.create("test-filter", new MetricRecorder() {}),
-        new CachedChannelManager(cfg -> mock(ManagedChannel.class)));
+        new CachedChannelManager(cfg -> grpcCleanup.register(
+            InProcessChannelBuilder.forName("unused").directExecutor().build())))) {
+      ClientBuildContext buildCtx =
+          ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
+      assertThat(filter.buildClientInterceptor(config, overrideConfig, buildCtx)).isNotNull();
+      assertThat(buildCtx.requiresRequestPayloadAccess()).isEqualTo(expectedReq);
+      assertThat(buildCtx.requiresResponsePayloadAccess()).isEqualTo(expectedResp);
+    }
   }
 
   @Test
@@ -362,13 +372,7 @@ public class ExternalProcessorFilterTest {
     ExternalProcessorFilterConfig config =
         provider.parseFilterConfig(Any.pack(proto), filterContext).config;
 
-    try (ExternalProcessorFilter filter = createFilterWithStubbedChannelManager()) {
-      ClientBuildContext buildCtx =
-          ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
-      assertThat(filter.buildClientInterceptor(config, null, buildCtx)).isNotNull();
-      assertThat(buildCtx.requiresRequestPayloadAccess()).isFalse();
-      assertThat(buildCtx.requiresResponsePayloadAccess()).isFalse();
-    }
+    assertPayloadAccess(config, null, false, false);
   }
 
   @Test
@@ -382,13 +386,7 @@ public class ExternalProcessorFilterTest {
     ExternalProcessorFilterConfig config =
         provider.parseFilterConfig(Any.pack(proto), filterContext).config;
 
-    try (ExternalProcessorFilter filter = createFilterWithStubbedChannelManager()) {
-      ClientBuildContext buildCtx =
-          ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
-      assertThat(filter.buildClientInterceptor(config, null, buildCtx)).isNotNull();
-      assertThat(buildCtx.requiresRequestPayloadAccess()).isFalse();
-      assertThat(buildCtx.requiresResponsePayloadAccess()).isFalse();
-    }
+    assertPayloadAccess(config, null, false, false);
   }
 
   @Test
@@ -401,13 +399,7 @@ public class ExternalProcessorFilterTest {
     ExternalProcessorFilterConfig config =
         provider.parseFilterConfig(Any.pack(proto), filterContext).config;
 
-    try (ExternalProcessorFilter filter = createFilterWithStubbedChannelManager()) {
-      ClientBuildContext buildCtx =
-          ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
-      assertThat(filter.buildClientInterceptor(config, null, buildCtx)).isNotNull();
-      assertThat(buildCtx.requiresRequestPayloadAccess()).isTrue();
-      assertThat(buildCtx.requiresResponsePayloadAccess()).isFalse();
-    }
+    assertPayloadAccess(config, null, true, false);
   }
 
   @Test
@@ -421,13 +413,7 @@ public class ExternalProcessorFilterTest {
     ExternalProcessorFilterConfig config =
         provider.parseFilterConfig(Any.pack(proto), filterContext).config;
 
-    try (ExternalProcessorFilter filter = createFilterWithStubbedChannelManager()) {
-      ClientBuildContext buildCtx =
-          ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
-      assertThat(filter.buildClientInterceptor(config, null, buildCtx)).isNotNull();
-      assertThat(buildCtx.requiresRequestPayloadAccess()).isFalse();
-      assertThat(buildCtx.requiresResponsePayloadAccess()).isTrue();
-    }
+    assertPayloadAccess(config, null, false, true);
   }
 
   @Test
@@ -446,13 +432,7 @@ public class ExternalProcessorFilterTest {
     ExternalProcessorFilterOverrideConfig overrideConfig =
         provider.parseFilterConfigOverride(Any.pack(perRoute), filterContext).config;
 
-    try (ExternalProcessorFilter filter = createFilterWithStubbedChannelManager()) {
-      ClientBuildContext buildCtx =
-          ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
-      assertThat(filter.buildClientInterceptor(config, overrideConfig, buildCtx)).isNotNull();
-      assertThat(buildCtx.requiresRequestPayloadAccess()).isTrue();
-      assertThat(buildCtx.requiresResponsePayloadAccess()).isFalse();
-    }
+    assertPayloadAccess(config, overrideConfig, true, false);
   }
 
   @Test
@@ -476,12 +456,6 @@ public class ExternalProcessorFilterTest {
     ExternalProcessorFilterOverrideConfig overrideConfig =
         provider.parseFilterConfigOverride(Any.pack(perRoute), filterContext).config;
 
-    try (ExternalProcessorFilter filter = createFilterWithStubbedChannelManager()) {
-      ClientBuildContext buildCtx =
-          ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService());
-      assertThat(filter.buildClientInterceptor(config, overrideConfig, buildCtx)).isNotNull();
-      assertThat(buildCtx.requiresRequestPayloadAccess()).isFalse();
-      assertThat(buildCtx.requiresResponsePayloadAccess()).isFalse();
-    }
+    assertPayloadAccess(config, overrideConfig, false, false);
   }
 }

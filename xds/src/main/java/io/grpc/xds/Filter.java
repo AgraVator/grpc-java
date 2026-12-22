@@ -17,15 +17,12 @@
 package io.grpc.xds;
 
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
-import static com.google.common.base.Preconditions.checkState;
 
 import com.github.udpa.udpa.type.v1.TypedStruct;
 import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -45,20 +42,11 @@ import io.grpc.ServerInterceptor;
 import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import java.io.Closeable;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.Deque;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -75,15 +63,6 @@ interface Filter extends Closeable {
   /** Represents an opaque data structure holding configuration for a filter. */
   interface FilterConfig {
     String typeUrl();
-
-    /**
-     * Direct nested filter configs that this config may run on the specified side ({@code isServer}
-     * {@code false} for client, {@code true} for server). Configs whose execution is unsupported on
-     * that side must be omitted so they are not instantiated.
-     */
-    default List<NamedFilterConfig> directNestedFilterConfigs(boolean isServer) {
-      return Collections.emptyList();
-    }
   }
 
   /** Result of unwrapping a UDPA or xDS {@code TypedStruct} envelope, if present. */
@@ -117,203 +96,28 @@ interface Filter extends Closeable {
   }
 
   /**
-   * Collects every filter config that needs an active {@link Filter} instance: the HCM's top-level
-   * configs, their transitive nested configs for this side, and the transitive nested configs of
-   * compatible per-vhost, per-route, and (on client) per-cluster-weight overrides. Returned entries
-   * are deduplicated by {@link NamedFilterConfig#filterStateKey()}.
+   * Returns the filter instance for {@code cfg} from {@code next} or {@code current}, or creates
+   * one via {@code registry}, recording it into {@code next}.
    */
-  static List<NamedFilterConfig> collectAllFilterConfigs(
-      @Nullable List<NamedFilterConfig> hcmConfigs,
-      @Nullable List<VirtualHost> vhosts,
-      boolean isServer,
-      FilterRegistry filterRegistry) {
-    if (hcmConfigs == null) {
-      return ImmutableList.of();
-    }
-    Map<String, NamedFilterConfig> collected = new LinkedHashMap<>();
-    Map<String, FilterConfig> topLevelByName = new HashMap<>();
-    Deque<FilterConfig> toExpand = new ArrayDeque<>();
-    // Identity-keyed so distinct FilterConfig instances sharing a filterStateKey() still expand
-    // all of their transitive children.
-    Set<FilterConfig> expanded = Collections.newSetFromMap(new IdentityHashMap<>());
-
-    for (NamedFilterConfig top : hcmConfigs) {
-      collected.putIfAbsent(top.filterStateKey(), top);
-      topLevelByName.put(top.name, top.filterConfig);
-      if (expanded.add(top.filterConfig)) {
-        toExpand.add(top.filterConfig);
-      }
-    }
-
-    if (vhosts != null) {
-      Consumer<Map<String, FilterConfig>> enqueueOverrides = overrides -> {
-        for (Map.Entry<String, FilterConfig> entry : overrides.entrySet()) {
-          FilterConfig topConfig = topLevelByName.get(entry.getKey());
-          FilterConfig override = entry.getValue();
-          if (topConfig != null
-              && isCompatibleOverride(topConfig, override, filterRegistry)
-              && expanded.add(override)) {
-            toExpand.add(override);
-          }
-        }
-      };
-      boolean includeWeightedClusters = !isServer;
-      for (VirtualHost vhost : vhosts) {
-        enqueueOverrides.accept(vhost.filterConfigOverrides());
-        for (VirtualHost.Route route : vhost.routes()) {
-          enqueueOverrides.accept(route.filterConfigOverrides());
-          if (includeWeightedClusters
-              && route.routeAction() != null
-              && route.routeAction().weightedClusters() != null) {
-            for (VirtualHost.Route.RouteAction.ClusterWeight weight
-                : route.routeAction().weightedClusters()) {
-              enqueueOverrides.accept(weight.filterConfigOverrides());
-            }
-          }
-        }
-      }
-    }
-
-    while (!toExpand.isEmpty()) {
-      FilterConfig current = toExpand.poll();
-      for (NamedFilterConfig nested : current.directNestedFilterConfigs(isServer)) {
-        collected.putIfAbsent(nested.filterStateKey(), nested);
-        if (expanded.add(nested.filterConfig)) {
-          toExpand.add(nested.filterConfig);
-        }
-      }
-    }
-    return ImmutableList.copyOf(collected.values());
-  }
-
-  /**
-   * Looks up the most specific per-filter override config for {@code name}, with precedence
-   * {@code weight} &gt; {@code route} &gt; {@code vhost}.
-   */
-  @Nullable
-  static FilterConfig lookupOverride(
-      String name,
-      @Nullable VirtualHost vhost,
-      @Nullable VirtualHost.Route route,
-      @Nullable VirtualHost.Route.RouteAction.ClusterWeight weight) {
-    FilterConfig override = weight != null ? weight.filterConfigOverrides().get(name) : null;
-    if (override == null && route != null) {
-      override = route.filterConfigOverrides().get(name);
-    }
-    return override != null || vhost == null ? override : vhost.filterConfigOverrides().get(name);
-  }
-
-  /**
-   * Returns {@code true} if {@code overrideConfig} is non-null and its registered {@link Provider}
-   * matches that of {@code topConfig}.
-   */
-  static boolean isCompatibleOverride(
-      FilterConfig topConfig, @Nullable FilterConfig overrideConfig, FilterRegistry registry) {
-    if (overrideConfig == null
-        || topConfig.typeUrl() == null
-        || overrideConfig.typeUrl() == null) {
-      return false;
-    }
-    Filter.Provider topProvider = registry.get(topConfig.typeUrl());
-    return topProvider != null && topProvider == registry.get(overrideConfig.typeUrl());
-  }
-
-  /** Result of staging filter instances prior to swapping active configuration. */
-  final class StagedFilters {
-    final Map<String, Filter> next;
-    final List<Filter> newlyCreated;
-    final List<Filter> toClose;
-
-    StagedFilters(Map<String, Filter> next, List<Filter> newlyCreated, List<Filter> toClose) {
-      this.next = next;
-      this.newlyCreated = newlyCreated;
-      this.toClose = toClose;
-    }
-  }
-
-  /**
-   * Stages the next active filter map without mutating {@code current}, reusing existing instances
-   * by {@link NamedFilterConfig#filterStateKey()}, instantiating missing ones (rolling back any
-   * newly created instances if instantiation fails), and collecting removed instances to close
-   * post-swap.
-   */
-  static StagedFilters stageFilters(
+  static Filter getOrCreateFilter(
       Map<String, Filter> current,
-      @Nullable List<NamedFilterConfig> desired,
+      Map<String, Filter> next,
+      NamedFilterConfig cfg,
       FilterRegistry registry,
       Function<NamedFilterConfig, FilterContext> ctxFactory) {
-    Map<String, Filter> next = new HashMap<>();
-    List<Filter> newlyCreated = new ArrayList<>();
-    try {
-      if (desired != null) {
-        for (NamedFilterConfig cfg : desired) {
-          String key = cfg.filterStateKey();
-          if (next.containsKey(key)) {
-            continue;
-          }
-          Filter existing = current.get(key);
-          if (existing != null) {
-            next.put(key, existing);
-          } else {
-            String typeUrl = cfg.filterConfig.typeUrl();
-            Filter.Provider provider = checkNotNull(registry.get(typeUrl), "provider %s", typeUrl);
-            Filter created = checkNotNull(
-                provider.newInstance(ctxFactory.apply(cfg)), "filter %s", key);
-            newlyCreated.add(created);
-            next.put(key, created);
-          }
-        }
-      }
-    } catch (Throwable t) {
-      closeAllAddingSuppressed(newlyCreated, t);
-      throw t;
+    String key = cfg.filterStateKey();
+    Filter filter = next.get(key);
+    if (filter != null) {
+      return filter;
     }
-    List<Filter> toClose = new ArrayList<>();
-    for (Map.Entry<String, Filter> entry : current.entrySet()) {
-      if (!next.containsKey(entry.getKey())) {
-        toClose.add(entry.getValue());
-      }
+    filter = current.get(key);
+    if (filter == null) {
+      String typeUrl = cfg.filterConfig.typeUrl();
+      Provider provider = checkNotNull(registry.get(typeUrl), "provider %s", typeUrl);
+      filter = checkNotNull(provider.newInstance(ctxFactory.apply(cfg)), "filter %s", key);
     }
-    return new StagedFilters(next, newlyCreated, toClose);
-  }
-
-  /**
-   * Closes every filter in {@code filters} without short-circuiting if one throws, attaching any
-   * subsequent exceptions as suppressed on the first and rethrowing it.
-   */
-  static void closeAll(Collection<Filter> filters) {
-    Throwable first = null;
-    for (Filter filter : filters) {
-      try {
-        filter.close();
-      } catch (Throwable t) {
-        if (first == null) {
-          first = t;
-        } else if (first != t) {
-          first.addSuppressed(t);
-        }
-      }
-    }
-    if (first != null) {
-      Throwables.throwIfUnchecked(first);
-      throw new AssertionError(first);
-    }
-  }
-
-  /**
-   * Closes every filter in {@code filters} during rollback, attaching any exceptions as suppressed
-   * on {@code primary} so rollback failures never mask the primary exception.
-   */
-  static void closeAllAddingSuppressed(Collection<Filter> filters, Throwable primary) {
-    for (Filter filter : filters) {
-      try {
-        filter.close();
-      } catch (Throwable t) {
-        if (primary != t) {
-          primary.addSuppressed(t);
-        }
-      }
-    }
+    next.put(key, filter);
+    return filter;
   }
 
   /**
@@ -396,9 +200,7 @@ interface Filter extends Closeable {
     }
   };
 
-  /**
-   * Combines client interceptors into a single interceptor executing them in list order.
-   */
+  /** Combines client interceptors into a single interceptor executing them in list order. */
   static ClientInterceptor combineClientInterceptors(List<ClientInterceptor> interceptors) {
     if (interceptors.isEmpty()) {
       return NOOP_CLIENT_INTERCEPTOR;
@@ -416,9 +218,7 @@ interface Filter extends Closeable {
     };
   }
 
-  /**
-   * Combines server interceptors into a single interceptor executing them in list order.
-   */
+  /** Combines server interceptors into a single interceptor executing them in list order. */
   static ServerInterceptor combineServerInterceptors(List<ServerInterceptor> interceptors) {
     if (interceptors.isEmpty()) {
       return NOOP_SERVER_INTERCEPTOR;
@@ -440,38 +240,39 @@ interface Filter extends Closeable {
   }
 
   /**
-   * Per-build context passed to {@link Filter#buildClientInterceptor}. Invalidated immediately
-   * after the build call returns; filters must not retain a reference to it.
+   * Per-build context passed to {@link Filter#buildClientInterceptor}. Filters must only call
+   * {@link #requireRequestPayloadAccess()} or {@link #requireResponsePayloadAccess()} when
+   * returning a non-null interceptor, and must not retain a reference to this context after the
+   * build call returns.
    */
   final class ClientBuildContext {
     private final ScheduledExecutorService scheduler;
-    private Map<String, Filter> activeFilters;
+    private final Function<NamedFilterConfig, Filter> filterLookup;
     private boolean requiresRequestPayload;
     private boolean requiresResponsePayload;
-    private boolean invalidated;
 
-    ClientBuildContext(ScheduledExecutorService scheduler, Map<String, Filter> activeFilters) {
+    ClientBuildContext(
+        ScheduledExecutorService scheduler, Function<NamedFilterConfig, Filter> filterLookup) {
       this.scheduler = checkNotNull(scheduler, "scheduler");
-      this.activeFilters = checkNotNull(activeFilters, "activeFilters");
+      this.filterLookup = checkNotNull(filterLookup, "filterLookup");
     }
 
     @VisibleForTesting
     static ClientBuildContext forTesting(ScheduledExecutorService scheduler) {
-      return new ClientBuildContext(scheduler, Collections.emptyMap());
+      return new ClientBuildContext(scheduler, cfg -> {
+        throw new IllegalStateException("No filter lookup configured for " + cfg.filterStateKey());
+      });
     }
 
     ScheduledExecutorService scheduler() {
-      checkOpen();
       return scheduler;
     }
 
     void requireRequestPayloadAccess() {
-      checkOpen();
       requiresRequestPayload = true;
     }
 
     void requireResponsePayloadAccess() {
-      checkOpen();
       requiresResponsePayload = true;
     }
 
@@ -484,100 +285,55 @@ interface Filter extends Closeable {
     }
 
     @Nullable
-    ClientInterceptor buildNestedInterceptor(NamedFilterConfig nested) {
-      checkOpen();
-      checkNotNull(nested, "nested");
-      String key = nested.filterStateKey();
-      Filter filter = checkNotNull(activeFilters.get(key), "No active filter for %s", key);
-      ClientBuildContext childCtx = new ClientBuildContext(scheduler, activeFilters);
-      try {
-        ClientInterceptor interceptor =
-            filter.buildClientInterceptor(nested.filterConfig, null, childCtx);
-        if (interceptor != null) {
-          this.requiresRequestPayload |= childCtx.requiresRequestPayload;
-          this.requiresResponsePayload |= childCtx.requiresResponsePayload;
-        }
-        return interceptor;
-      } finally {
-        childCtx.invalidate();
-      }
-    }
-
-    @Nullable
     ClientInterceptor buildNestedInterceptorChain(List<NamedFilterConfig> nested) {
-      checkOpen();
       checkNotNull(nested, "nested");
       List<ClientInterceptor> interceptors = new ArrayList<>(nested.size());
       for (NamedFilterConfig cfg : nested) {
-        ClientInterceptor interceptor = buildNestedInterceptor(cfg);
+        checkNotNull(cfg, "nested element");
+        Filter filter = checkNotNull(
+            filterLookup.apply(cfg), "No filter for %s", cfg.filterStateKey());
+        ClientInterceptor interceptor = filter.buildClientInterceptor(cfg.filterConfig, null, this);
         if (interceptor != null) {
           interceptors.add(interceptor);
         }
       }
       return interceptors.isEmpty() ? null : combineClientInterceptors(interceptors);
     }
-
-    void invalidate() {
-      invalidated = true;
-      activeFilters = null;
-    }
-
-    private void checkOpen() {
-      checkState(!invalidated, "ClientBuildContext has been invalidated");
-    }
   }
 
   /**
-   * Per-build context passed to {@link Filter#buildServerInterceptor}. Invalidated immediately
-   * after the build call returns; filters must not retain a reference to it.
+   * Per-build context passed to {@link Filter#buildServerInterceptor}. Filters must not retain a
+   * reference to this context after the build call returns.
    */
   final class ServerBuildContext {
-    private Map<String, Filter> activeFilters;
-    private boolean invalidated;
+    private static final ServerBuildContext EMPTY = new ServerBuildContext(cfg -> {
+      throw new IllegalStateException("No filter lookup configured for " + cfg.filterStateKey());
+    });
 
-    ServerBuildContext(Map<String, Filter> activeFilters) {
-      this.activeFilters = checkNotNull(activeFilters, "activeFilters");
+    private final Function<NamedFilterConfig, Filter> filterLookup;
+
+    ServerBuildContext(Function<NamedFilterConfig, Filter> filterLookup) {
+      this.filterLookup = checkNotNull(filterLookup, "filterLookup");
     }
 
     static ServerBuildContext empty() {
-      return new ServerBuildContext(Collections.emptyMap());
-    }
-
-    @Nullable
-    ServerInterceptor buildNestedInterceptor(NamedFilterConfig nested) {
-      checkOpen();
-      checkNotNull(nested, "nested");
-      String key = nested.filterStateKey();
-      Filter filter = checkNotNull(activeFilters.get(key), "No active filter for %s", key);
-      ServerBuildContext childCtx = new ServerBuildContext(activeFilters);
-      try {
-        return filter.buildServerInterceptor(nested.filterConfig, null, childCtx);
-      } finally {
-        childCtx.invalidate();
-      }
+      return EMPTY;
     }
 
     @Nullable
     ServerInterceptor buildNestedInterceptorChain(List<NamedFilterConfig> nested) {
-      checkOpen();
       checkNotNull(nested, "nested");
       List<ServerInterceptor> interceptors = new ArrayList<>(nested.size());
       for (NamedFilterConfig cfg : nested) {
-        ServerInterceptor interceptor = buildNestedInterceptor(cfg);
+        checkNotNull(cfg, "nested element");
+        Filter filter = checkNotNull(
+            filterLookup.apply(cfg), "No filter for %s", cfg.filterStateKey());
+        ServerInterceptor interceptor = filter.buildServerInterceptor(cfg.filterConfig, null, this);
         if (interceptor != null) {
           interceptors.add(interceptor);
         }
       }
       return interceptors.isEmpty() ? null : combineServerInterceptors(interceptors);
-    }
-
-    void invalidate() {
-      invalidated = true;
-      activeFilters = null;
-    }
-
-    private void checkOpen() {
-      checkState(!invalidated, "ServerBuildContext has been invalidated");
     }
   }
 
@@ -639,16 +395,7 @@ interface Filter extends Closeable {
 
       abstract Builder filterRegistry(FilterRegistry filterRegistry);
 
-      abstract FilterConfigParseContext autoBuild();
-
-      final FilterConfigParseContext build() {
-        FilterConfigParseContext context = autoBuild();
-        checkArgument(
-            context.recursionDepth() >= 0,
-            "recursionDepth must be non-negative: %s",
-            context.recursionDepth());
-        return context;
-      }
+      abstract FilterConfigParseContext build();
     }
   }
 

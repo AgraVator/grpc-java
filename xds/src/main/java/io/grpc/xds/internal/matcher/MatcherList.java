@@ -20,29 +20,25 @@ import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
 final class MatcherList<A> extends UnifiedMatcher<A> {
   private final List<FieldMatcher<A>> matchers;
-  @Nullable
+  @Nullable 
   private final OnMatch<A> onNoMatch;
 
   MatcherList(Matcher.MatcherList proto, @Nullable Matcher.OnMatch onNoMatchProto,
-      boolean allowKeepMatching, boolean allowEmptyMatcher,
       Function<TypedExtensionConfig, A> actionParser) {
     if (proto.getMatchersCount() == 0) {
       throw new IllegalArgumentException("MatcherList must contain at least one FieldMatcher");
     }
     this.matchers = new ArrayList<>(proto.getMatchersCount());
     for (Matcher.MatcherList.FieldMatcher fm : proto.getMatchersList()) {
-      matchers.add(
-          new FieldMatcher<>(fm, allowKeepMatching, allowEmptyMatcher, actionParser));
+      matchers.add(new FieldMatcher<>(fm, actionParser));
     }
     if (onNoMatchProto != null) {
-      this.onNoMatch = new OnMatch<>(
-          onNoMatchProto, allowKeepMatching, allowEmptyMatcher, actionParser);
+      this.onNoMatch = new OnMatch<>(onNoMatchProto, actionParser);
     } else {
       this.onNoMatch = null;
     }
@@ -55,13 +51,13 @@ final class MatcherList<A> extends UnifiedMatcher<A> {
       if (matcher.matches(context)) {
         MatchResult<A> result = matcher.onMatch.evaluate(context);
         accumulated.addAll(result.actions);
-
+        
         if (result.matched) {
           return MatchResult.create(accumulated);
         }
       }
     }
-
+    
     if (onNoMatch != null) {
       MatchResult<A> noMatchResult = onNoMatch.evaluate(context);
       accumulated.addAll(noMatchResult.actions);
@@ -71,29 +67,17 @@ final class MatcherList<A> extends UnifiedMatcher<A> {
     }
     return MatchResult.noMatch(accumulated);
   }
-
-  @Override
-  public void forEachAction(Consumer<A> actionConsumer) {
-    for (FieldMatcher<A> matcher : matchers) {
-      matcher.onMatch.forEachAction(actionConsumer);
-    }
-    if (onNoMatch != null) {
-      onNoMatch.forEachAction(actionConsumer);
-    }
-  }
-
+  
   private static final class FieldMatcher<A> {
     private final PredicateEvaluator predicate;
     private final OnMatch<A> onMatch;
-
-    FieldMatcher(Matcher.MatcherList.FieldMatcher proto,
-        boolean allowKeepMatching, boolean allowEmptyMatcher,
+    
+    FieldMatcher(Matcher.MatcherList.FieldMatcher proto, 
         Function<TypedExtensionConfig, A> actionParser) {
       this.predicate = PredicateEvaluator.fromProto(proto.getPredicate());
-      this.onMatch = new OnMatch<>(
-          proto.getOnMatch(), allowKeepMatching, allowEmptyMatcher, actionParser);
+      this.onMatch = new OnMatch<>(proto.getOnMatch(), actionParser);
     }
-
+    
     boolean matches(MatchContext context) {
       return predicate.evaluate(context);
     }

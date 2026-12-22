@@ -18,14 +18,11 @@ package io.grpc.xds.internal.matcher;
 
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -33,15 +30,14 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
   private static final String TYPE_URL_HTTP_ATTRIBUTES_CEL_INPUT =
       "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput";
   private final MatchInput input;
-  @Nullable
+  @Nullable 
   private final Map<String, OnMatch<A>> exactMatchMap;
-  @Nullable
+  @Nullable 
   private final PrefixTrie<A> prefixTrie;
-  @Nullable
+  @Nullable 
   private final OnMatch<A> onNoMatch;
-
+  
   MatcherTree(Matcher.MatcherTree proto, @Nullable Matcher.OnMatch onNoMatchProto,
-      boolean allowKeepMatching, boolean allowEmptyMatcher,
       Function<TypedExtensionConfig, A> actionParser) {
     if (!proto.hasInput()) {
       throw new IllegalArgumentException("MatcherTree must have input");
@@ -51,13 +47,13 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
       throw new IllegalArgumentException(
           "HttpAttributesCelMatchInput cannot be used with MatcherTree");
     }
-
+    
     if (proto.hasCustomMatch()) {
       throw new IllegalArgumentException("MatcherTree does not support custom_match");
     }
-
+    
     this.input = UnifiedMatcher.resolveInput(proto.getInput());
-
+    
     if (proto.hasExactMatchMap()) {
       Matcher.MatcherTree.MatchMap matchMap = proto.getExactMatchMap();
       if (matchMap.getMapCount() == 0) {
@@ -65,10 +61,10 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
             "MatcherTree exact_match_map must contain at least one entry");
       }
       this.exactMatchMap = new HashMap<>();
-      for (Map.Entry<String, Matcher.OnMatch> entry :
+      for (Map.Entry<String, Matcher.OnMatch> entry : 
           matchMap.getMapMap().entrySet()) {
         this.exactMatchMap.put(entry.getKey(),
-            new OnMatch<>(entry.getValue(), allowKeepMatching, allowEmptyMatcher, actionParser));
+            new OnMatch<>(entry.getValue(), actionParser));
       }
       this.prefixTrie = null;
     } else if (proto.hasPrefixMatchMap()) {
@@ -78,10 +74,10 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
             "MatcherTree prefix_match_map must contain at least one entry");
       }
       this.prefixTrie = new PrefixTrie<>();
-      for (Map.Entry<String, Matcher.OnMatch> entry :
+      for (Map.Entry<String, Matcher.OnMatch> entry : 
           matchMap.getMapMap().entrySet()) {
         this.prefixTrie.insert(entry.getKey(),
-            new OnMatch<>(entry.getValue(), allowKeepMatching, allowEmptyMatcher, actionParser));
+            new OnMatch<>(entry.getValue(), actionParser));
       }
       this.exactMatchMap = null;
     } else {
@@ -89,8 +85,7 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
           "MatcherTree must have either exact_match_map or prefix_match_map");
     }
     if (onNoMatchProto != null) {
-      this.onNoMatch = new OnMatch<>(
-          onNoMatchProto, allowKeepMatching, allowEmptyMatcher, actionParser);
+      this.onNoMatch = new OnMatch<>(onNoMatchProto, actionParser);
     } else {
       this.onNoMatch = null;
     }
@@ -98,6 +93,7 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
 
   @Override
   public MatchResult<A> match(MatchContext context) {
+
     Object valueObj = input.apply(context);
     if (!(valueObj instanceof String)) {
       return onNoMatch != null ? onNoMatch.evaluate(context) : MatchResult.noMatch();
@@ -109,28 +105,11 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
     return matchPrefix(value, context);
   }
 
-  @Override
-  public void forEachAction(Consumer<A> actionConsumer) {
-    if (exactMatchMap != null) {
-      for (OnMatch<A> onMatch : exactMatchMap.values()) {
-        onMatch.forEachAction(actionConsumer);
-      }
-    } else {
-      prefixTrie.forEachOnMatch(onMatch -> onMatch.forEachAction(actionConsumer));
-    }
-    if (onNoMatch != null) {
-      onNoMatch.forEachAction(actionConsumer);
-    }
-  }
-
   private MatchResult<A> matchExact(String value, MatchContext context) {
     OnMatch<A> match = exactMatchMap.get(value);
     if (match != null) {
       MatchResult<A> result = match.evaluate(context);
-      if (result.matched) {
-        return result;
-      }
-      if (onNoMatch == null) {
+      if (result.matched || onNoMatch == null) {
         return result;
       }
       return evaluateOnNoMatch(context, new ArrayList<>(result.actions));
@@ -207,20 +186,6 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
       // Evaluate longest matching prefix first
       Collections.reverse(matchingPrefixes);
       return matchingPrefixes;
-    }
-
-    void forEachOnMatch(Consumer<OnMatch<A>> consumer) {
-      Deque<TrieNode<A>> stack = new ArrayDeque<>();
-      stack.push(root);
-      while (!stack.isEmpty()) {
-        TrieNode<A> node = stack.pop();
-        if (node.onMatch != null) {
-          consumer.accept(node.onMatch);
-        }
-        for (TrieNode<A> child : node.children.values()) {
-          stack.push(child);
-        }
-      }
     }
 
     private static final class TrieNode<A> {

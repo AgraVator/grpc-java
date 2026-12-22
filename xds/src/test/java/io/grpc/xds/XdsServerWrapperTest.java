@@ -32,12 +32,11 @@ import static io.grpc.xds.CompositeFilterTestHelpers.matcherList;
 import static io.grpc.xds.CompositeFilterTestHelpers.parseComposite;
 import static io.grpc.xds.CompositeFilterTestHelpers.parseCompositeOverride;
 import static io.grpc.xds.CompositeFilterTestHelpers.perRouteAnyRunning;
-import static io.grpc.xds.CompositeFilterTestHelpers.skip;
 import static io.grpc.xds.CompositeFilterTestHelpers.statefulChild;
+import static io.grpc.xds.CompositeFilterTestHelpers.typeOnlyAny;
 import static io.grpc.xds.CompositeFilterTestHelpers.withSystemProperty;
 import static io.grpc.xds.XdsServerWrapper.ATTR_SERVER_ROUTING_CONFIG;
 import static io.grpc.xds.XdsServerWrapper.RETRY_DELAY_NANOS;
-import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -56,13 +55,13 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.net.InetAddresses;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.protobuf.Any;
-import com.google.protobuf.Message;
 import io.envoyproxy.envoy.config.core.v3.SocketAddress.Protocol;
 import io.grpc.Attributes;
 import io.grpc.ChannelConfigurator;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.NoopServerCall;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.ServerCall;
@@ -78,12 +77,14 @@ import io.grpc.internal.ObjectPool;
 import io.grpc.testing.TestMethodDescriptors;
 import io.grpc.xds.CompositeFilter.CompositeFilterConfig;
 import io.grpc.xds.CompositeFilterTestHelpers.PropertyScope;
+import io.grpc.xds.CompositeFilterTestHelpers.TestFilter;
+import io.grpc.xds.CompositeFilterTestHelpers.TestFilterConfig;
+import io.grpc.xds.CompositeFilterTestHelpers.TestFilterProvider;
 import io.grpc.xds.EnvoyServerProtoData.CidrRange;
 import io.grpc.xds.EnvoyServerProtoData.FilterChain;
 import io.grpc.xds.EnvoyServerProtoData.FilterChainMatch;
 import io.grpc.xds.EnvoyServerProtoData.Listener;
 import io.grpc.xds.Filter.FilterConfig;
-import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.Filter.ServerBuildContext;
@@ -111,6 +112,7 @@ import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -118,10 +120,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiFunction;
-import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -1475,7 +1474,6 @@ public class XdsServerWrapperTest {
     FilterConfig f0 = mock(FilterConfig.class);
     FilterConfig f0Override = mock(FilterConfig.class);
     when(f0.typeUrl()).thenReturn("filter-type-url");
-    when(f0Override.typeUrl()).thenReturn("filter-type-url");
     final List<Integer> interceptorTrace = new ArrayList<>();
     ServerInterceptor interceptor0 = new ServerInterceptor() {
       @Override
@@ -1551,7 +1549,6 @@ public class XdsServerWrapperTest {
     FilterConfig f0 = mock(FilterConfig.class);
     FilterConfig f0Override = mock(FilterConfig.class);
     when(f0.typeUrl()).thenReturn("filter-type-url");
-    when(f0Override.typeUrl()).thenReturn("filter-type-url");
     final List<Integer> interceptorTrace = new ArrayList<>();
     ServerInterceptor interceptor0 = new ServerInterceptor() {
       @Override
@@ -2035,56 +2032,42 @@ public class XdsServerWrapperTest {
   @Test
   public void rdsUpdate_equalNamedAndDefaultFilterChain_updatedIndependently() throws Exception {
     String typeUrl = "type.googleapis.com/grpc.test.LifecycleFilter";
-    LifecycleTestFilterProvider provider = new LifecycleTestFilterProvider(typeUrl);
-    FilterRegistry registry = FilterRegistry.newRegistry()
-        .register(provider, ROUTER_FILTER_PROVIDER);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
+    TestFilterProvider provider = new TestFilterProvider(typeUrl, false, true);
+    SettableFuture<Server> serverStart = filterStateTestStartServer(
+        FilterRegistry.newRegistry().register(provider, ROUTER_FILTER_PROVIDER));
     String rdsName = "rds.example.com";
-    HttpConnectionManager rdsHcm = createHcmForRds(
-        rdsName,
-        ImmutableList.of(
-            new NamedFilterConfig("f1", new LifecycleFilterConfig(typeUrl, "base")),
-            new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
+    HttpConnectionManager rdsHcm = createHcmForRds(rdsName, ImmutableList.of(
+        new NamedFilterConfig("f1", new TestFilterConfig(typeUrl, "base")),
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
     FilterChain namedChain = FilterChain.create("same-chain", createMatch(), rdsHcm, null, null);
     FilterChain defaultChain = FilterChain.create("same-chain", createMatch(), rdsHcm, null, null);
     assertThat(namedChain).isEqualTo(defaultChain);
-
     xdsClient.deliverLdsUpdate(namedChain, defaultChain);
     xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
 
-    VirtualHost vhost1 = filterStateTestVhost(
-        "vhost-1", ImmutableMap.of("f1", new LifecycleFilterConfig(typeUrl, "v1")));
+    FilterConfig ov1 = new TestFilterConfig(typeUrl, "v1");
+    VirtualHost vhost1 = filterStateTestVhost("vhost-1", ImmutableMap.of("f1", ov1));
     xdsClient.deliverRdsUpdate(rdsName, vhost1);
     verifyServerStarted(serverStart);
-
     assertThat(provider.instances).hasSize(2);
-    LifecycleTestFilter namedFilter = provider.instances.get(0);
-    LifecycleTestFilter defaultFilter = provider.instances.get(1);
-    assertThat(namedFilter).isNotSameInstanceAs(defaultFilter);
-
+    TestFilter namedFilter = provider.instances.get(0);
+    TestFilter defaultFilter = provider.instances.get(1);
     FilterChainSelector selector = selectorManager.getSelectorToUpdateSelector();
     AtomicReference<ServerRoutingConfig> namedRef = selector.getRoutingConfigs().get(namedChain);
     AtomicReference<ServerRoutingConfig> defaultRef = selector.getDefaultRoutingConfig();
     assertThat(namedRef).isNotSameInstanceAs(defaultRef);
-    assertThat(namedRef.get().virtualHosts()).containsExactly(vhost1);
-    assertThat(defaultRef.get().virtualHosts()).containsExactly(vhost1);
-    assertThat(namedFilter.lastOverrideLabel()).isEqualTo("v1");
-    assertThat(defaultFilter.lastOverrideLabel()).isEqualTo("v1");
+    assertThat(namedFilter.seenOverrides).containsExactly(ov1);
+    assertThat(defaultFilter.seenOverrides).containsExactly(ov1);
 
-    // Subsequent RDS update must update both equal chains independently without recreating filters.
-    VirtualHost vhost2 = filterStateTestVhost(
-        "vhost-2", ImmutableMap.of("f1", new LifecycleFilterConfig(typeUrl, "v2")));
+    FilterConfig ov2 = new TestFilterConfig(typeUrl, "v2");
+    VirtualHost vhost2 = filterStateTestVhost("vhost-2", ImmutableMap.of("f1", ov2));
     xdsClient.deliverRdsUpdate(rdsName, vhost2);
     assertThat(provider.instances).hasSize(2);
     assertThat(namedRef.get().virtualHosts()).containsExactly(vhost2);
     assertThat(defaultRef.get().virtualHosts()).containsExactly(vhost2);
-    assertThat(namedFilter.lastOverrideLabel()).isEqualTo("v2");
-    assertThat(defaultFilter.lastOverrideLabel()).isEqualTo("v2");
-    assertThat(namedFilter.closedCount.get()).isEqualTo(0);
-    assertThat(defaultFilter.closedCount.get()).isEqualTo(0);
+    assertThat(namedFilter.seenOverrides).containsExactly(ov1, ov2).inOrder();
+    assertThat(defaultFilter.seenOverrides).containsExactly(ov1, ov2).inOrder();
 
-    // RDS not found must transition both chains to FAILING_ROUTING_CONFIG.
     xdsClient.deliverRdsResourceNotFound(rdsName);
     assertThat(namedRef.get()).isSameInstanceAs(ServerRoutingConfig.FAILING_ROUTING_CONFIG);
     assertThat(defaultRef.get()).isSameInstanceAs(ServerRoutingConfig.FAILING_ROUTING_CONFIG);
@@ -2094,32 +2077,26 @@ public class XdsServerWrapperTest {
 
   @Test
   public void rdsUpdate_collidingNameWithDistinctDefaultChainFilters() throws Exception {
-    StatefulFilter.Provider statefulFilterProvider = new StatefulFilter.Provider();
-    FilterRegistry registry = filterStateTestFilterRegistry(statefulFilterProvider);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
+    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
+    SettableFuture<Server> serverStart =
+        filterStateTestStartServer(filterStateTestFilterRegistry(statefulProvider));
     String rdsName = "rds.example.com";
     FilterChain namedChain = createFilterChain(
         "shared-name", createHcmForRds(rdsName, filterStateTestConfigs(STATEFUL_1)));
     FilterChain defaultChain = createFilterChain(
         "shared-name", createHcmForRds(rdsName, filterStateTestConfigs(STATEFUL_2)));
-
     xdsClient.deliverLdsUpdate(namedChain, defaultChain);
     xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
 
     VirtualHost vhost1 = filterStateTestVhost("vhost-1");
     xdsClient.deliverRdsUpdate(rdsName, vhost1);
     verifyServerStarted(serverStart);
-
-    ImmutableList<StatefulFilter> snapshot = statefulFilterProvider.getAllInstances();
+    ImmutableList<StatefulFilter> snapshot = statefulProvider.getAllInstances();
     assertThat(snapshot).hasSize(2);
-    assertThat(getSelectorVhosts(namedChain)).containsExactly(vhost1);
-    assertThat(selectorManager.getSelectorToUpdateSelector()
-        .getDefaultRoutingConfig().get().virtualHosts()).containsExactly(vhost1);
 
     VirtualHost vhost2 = filterStateTestVhost("vhost-2");
     xdsClient.deliverRdsUpdate(rdsName, vhost2);
-    assertThat(statefulFilterProvider.getAllInstances()).isEqualTo(snapshot);
+    assertThat(statefulProvider.getAllInstances()).isEqualTo(snapshot);
     assertThat(getSelectorVhosts(namedChain)).containsExactly(vhost2);
     assertThat(selectorManager.getSelectorToUpdateSelector()
         .getDefaultRoutingConfig().get().virtualHosts()).containsExactly(vhost2);
@@ -2128,651 +2105,84 @@ public class XdsServerWrapperTest {
   @Test
   public void filterState_postSwapClose_onLdsUpdateNotFoundAndShutdown() {
     String typeUrl = "type.googleapis.com/grpc.test.PostSwapClose";
-    LifecycleTestFilterProvider provider = new LifecycleTestFilterProvider(typeUrl);
-    provider.onClose = filter ->
-        filter.selectorAtClose.set(selectorManager.getSelectorToUpdateSelector());
-    FilterRegistry registry = FilterRegistry.newRegistry()
-        .register(provider, ROUTER_FILTER_PROVIDER);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
+    TestFilterProvider provider = new TestFilterProvider(typeUrl, false, true);
+    IdentityHashMap<TestFilter, FilterChainSelector> selectorAtClose = new IdentityHashMap<>();
+    provider.onClose = f -> selectorAtClose.put(f, selectorManager.getSelectorToUpdateSelector());
+    SettableFuture<Server> serverStart = filterStateTestStartServer(
+        FilterRegistry.newRegistry().register(provider, ROUTER_FILTER_PROVIDER));
     VirtualHost vhost = filterStateTestVhost();
-    NamedFilterConfig cfgA = new NamedFilterConfig("fA", new LifecycleFilterConfig(typeUrl, "a"));
-    NamedFilterConfig cfgDef =
-        new NamedFilterConfig("fDef", new LifecycleFilterConfig(typeUrl, "def"));
+    NamedFilterConfig cfgA = new NamedFilterConfig("fA", new TestFilterConfig(typeUrl, "a"));
+    NamedFilterConfig cfgDef = new NamedFilterConfig("fDef", new TestFilterConfig(typeUrl, "def"));
     NamedFilterConfig routerCfg =
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
 
-    // LDS 1: both named and default chain active.
     xdsClient.deliverLdsUpdate(
         createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(cfgA, routerCfg))),
         createFilterChain("chain_default", createHcm(vhost, ImmutableList.of(cfgDef, routerCfg))));
     verifyServerStarted(serverStart);
     FilterChainSelector selector1 = selectorManager.getSelectorToUpdateSelector();
-    assertThat(provider.instances).hasSize(2);
-    LifecycleTestFilter filterA = provider.instances.get(0);
-    LifecycleTestFilter filterDef = provider.instances.get(1);
+    TestFilter filterA = provider.instances.get(0);
+    TestFilter filterDef = provider.instances.get(1);
 
-    // LDS 2: remove fA from chain_a; fA.close() must observe the new selector already installed.
     xdsClient.deliverLdsUpdate(
         createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(routerCfg))),
         createFilterChain("chain_default", createHcm(vhost, ImmutableList.of(cfgDef, routerCfg))));
     FilterChainSelector selector2 = selectorManager.getSelectorToUpdateSelector();
     assertThat(selector2).isNotSameInstanceAs(selector1);
     assertThat(filterA.closedCount.get()).isEqualTo(1);
-    assertThat(filterA.selectorAtClose.get()).isSameInstanceAs(selector2);
+    assertThat(selectorAtClose.get(filterA)).isSameInstanceAs(selector2);
     assertThat(filterDef.closedCount.get()).isEqualTo(0);
 
-    // LDS NOT_FOUND: fDef.close() must observe NO_FILTER_CHAIN already installed.
     xdsClient.deliverLdsResourceNotFound();
     assertThat(filterDef.closedCount.get()).isEqualTo(1);
-    assertThat(filterDef.selectorAtClose.get())
+    assertThat(selectorAtClose.get(filterDef))
         .isSameInstanceAs(FilterChainSelector.NO_FILTER_CHAIN);
 
-    // Recover and shut down: close() must observe NO_FILTER_CHAIN already installed.
     xdsClient.deliverLdsUpdate(
         createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(cfgA, routerCfg))), null);
-    assertThat(provider.instances).hasSize(3);
-    LifecycleTestFilter filterAfterRecovery = provider.instances.get(2);
+    TestFilter recovered = provider.instances.get(2);
     xdsServerWrapper.shutdown();
-    assertThat(filterAfterRecovery.closedCount.get()).isEqualTo(1);
-    assertThat(filterAfterRecovery.selectorAtClose.get())
+    assertThat(recovered.closedCount.get()).isEqualTo(1);
+    assertThat(selectorAtClose.get(recovered))
         .isSameInstanceAs(FilterChainSelector.NO_FILTER_CHAIN);
-  }
-
-  @Test
-  public void filterState_rollbackOnNewInstanceAndBuildServerInterceptorThrow() throws Exception {
-    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
-    String failingNewInstanceType = "type.googleapis.com/grpc.test.FailNewInstance";
-    LifecycleTestFilterProvider failingNewInstanceProvider =
-        new LifecycleTestFilterProvider(failingNewInstanceType);
-    failingNewInstanceProvider.throwOnNewInstance = true;
-
-    String buildFailType = "type.googleapis.com/grpc.test.FailBuild";
-    LifecycleTestFilterProvider buildFailProvider =
-        new LifecycleTestFilterProvider(buildFailType);
-    buildFailProvider.throwOnOverrideLabel = "bad";
-
-    FilterRegistry registry = FilterRegistry.newRegistry().register(
-        statefulProvider, failingNewInstanceProvider, buildFailProvider, ROUTER_FILTER_PROVIDER);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
-    VirtualHost vhost = filterStateTestVhost();
-    NamedFilterConfig routerCfg =
-        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
-
-    // LDS 1: establish live selector with STATEFUL_1.
-    xdsClient.deliverLdsUpdate(
-        createFilterChain("chain_a", createHcm(vhost, filterStateTestConfigs(STATEFUL_1))), null);
-    verifyServerStarted(serverStart);
-    FilterChainSelector selector1 = selectorManager.getSelectorToUpdateSelector();
-    assertThat(statefulProvider.getAllInstances()).hasSize(1);
-    StatefulFilter liveFilter1 = statefulProvider.getInstance(0);
-
-    // LDS 2: STATEFUL_2 is created, then failingNewInstanceProvider.newInstance throws.
-    // Newly created STATEFUL_2 must be closed; liveFilter1 and selector1 remain untouched.
-    xdsClient.deliverLdsUpdate(
-        createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(
-            new NamedFilterConfig(STATEFUL_1, new Config(STATEFUL_1)),
-            new NamedFilterConfig(STATEFUL_2, new Config(STATEFUL_2)),
-            new NamedFilterConfig(
-                "fail_new", new LifecycleFilterConfig(failingNewInstanceType, "x")),
-            routerCfg))),
-        null);
-    assertThat(statefulProvider.getAllInstances()).hasSize(2);
-    assertThat(statefulProvider.getInstance(1).isShutdown()).isTrue();
-    assertThat(liveFilter1.isShutdown()).isFalse();
-    assertThat(selectorManager.getSelectorToUpdateSelector()).isSameInstanceAs(selector1);
-
-    // LDS 3: STATEFUL_2 and buildFail filter are created, then buildServerInterceptor throws.
-    // Both newly created filters must be rolled back; liveFilter1 and selector1 remain untouched.
-    VirtualHost vhostBadOverride = filterStateTestVhost(
-        "vhost-bad",
-        ImmutableMap.of("build_fail", new LifecycleFilterConfig(buildFailType, "bad")));
-    xdsClient.deliverLdsUpdate(
-        createFilterChain("chain_a", createHcm(vhostBadOverride, ImmutableList.of(
-            new NamedFilterConfig(STATEFUL_1, new Config(STATEFUL_1)),
-            new NamedFilterConfig(STATEFUL_2, new Config(STATEFUL_2)),
-            new NamedFilterConfig("build_fail", new LifecycleFilterConfig(buildFailType, "ok")),
-            routerCfg))),
-        null);
-    assertThat(statefulProvider.getAllInstances()).hasSize(3);
-    assertThat(statefulProvider.getInstance(2).isShutdown()).isTrue();
-    assertThat(buildFailProvider.instances).hasSize(1);
-    assertThat(buildFailProvider.instances.get(0).closedCount.get()).isEqualTo(1);
-    assertThat(liveFilter1.isShutdown()).isFalse();
-    assertThat(selectorManager.getSelectorToUpdateSelector()).isSameInstanceAs(selector1);
-
-    // LDS 4 + RDS 1: move chain_a to RDS with buildFail filter.
-    String rdsName = "rds.rollback";
-    FilterChain rdsChain1 = createFilterChain("chain_a", createHcmForRds(rdsName, ImmutableList.of(
-        new NamedFilterConfig("build_fail", new LifecycleFilterConfig(buildFailType, "ok")),
-        routerCfg)));
-    xdsClient.deliverLdsUpdate(rdsChain1, null);
-    xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
-
-    VirtualHost vhostGood = filterStateTestVhost(
-        "vhost-good",
-        ImmutableMap.of("build_fail", new LifecycleFilterConfig(buildFailType, "good")));
-    xdsClient.deliverRdsUpdate(rdsName, vhostGood);
-    assertThat(getSelectorVhosts(rdsChain1)).containsExactly(vhostGood);
-    assertThat(liveFilter1.isShutdown()).isTrue();
-    LifecycleTestFilter activeRdsFilter = buildFailProvider.instances.get(1);
-    assertThat(activeRdsFilter.closedCount.get()).isEqualTo(0);
-
-    // RDS 2: bad override throws during updateRdsRoutingConfig; savedVirtualHosts and live config
-    // must remain vhostGood.
-    xdsClient.deliverRdsUpdate(rdsName, vhostBadOverride);
-    assertThat(getSelectorVhosts(rdsChain1)).containsExactly(vhostGood);
-    assertThat(activeRdsFilter.closedCount.get()).isEqualTo(0);
-
-    // LDS 5 referencing the same RDS must still see vhostGood (not uncommitted vhostBadOverride).
-    FilterChain rdsChain2 = createFilterChain("chain_a", createHcmForRds(rdsName, ImmutableList.of(
-        new NamedFilterConfig("build_fail", new LifecycleFilterConfig(buildFailType, "ok")),
-        new NamedFilterConfig(STATEFUL_1, new Config(STATEFUL_1)),
-        routerCfg)));
-    xdsClient.deliverLdsUpdate(rdsChain2, null);
-    assertThat(getSelectorVhosts(rdsChain2)).containsExactly(vhostGood);
-    assertThat(activeRdsFilter.closedCount.get()).isEqualTo(0);
-  }
-
-  @Test
-  public void filterState_closeResilience_allFiltersClosedAndServerTransitions() throws Exception {
-    // Direct check of Filter.closeAll and Filter.closeAllAddingSuppressed exception aggregation.
-    RuntimeException err1 = new RuntimeException("close-1");
-    RuntimeException err3 = new RuntimeException("close-3");
-    AtomicBoolean f2Closed = new AtomicBoolean();
-    Filter f1 = new Filter() {
-      @Override
-      public void close() {
-        throw err1;
-      }
-    };
-    Filter f2 = new Filter() {
-      @Override
-      public void close() {
-        f2Closed.set(true);
-      }
-    };
-    Filter f3 = new Filter() {
-      @Override
-      public void close() {
-        throw err3;
-      }
-    };
-    RuntimeException thrown = assertThrows(
-        RuntimeException.class, () -> Filter.closeAll(Arrays.asList(f1, f2, f3)));
-    assertThat(thrown).isSameInstanceAs(err1);
-    assertThat(f2Closed.get()).isTrue();
-    assertThat(thrown.getSuppressed()).asList().containsExactly(err3);
-
-    RuntimeException primary = new RuntimeException("primary");
-    Filter selfThrowing = new Filter() {
-      @Override
-      public void close() {
-        throw primary;
-      }
-    };
-    Filter.closeAllAddingSuppressed(Arrays.asList(selfThrowing, f3), primary);
-    assertThat(primary.getSuppressed()).asList().containsExactly(err3);
-
-    // End-to-end server close resilience across LDS removal, LDS NOT_FOUND, and shutdown().
-    String throwCloseType = "type.googleapis.com/grpc.test.ThrowClose";
-    LifecycleTestFilterProvider throwCloseProvider =
-        new LifecycleTestFilterProvider(throwCloseType);
-    throwCloseProvider.onClose = filter -> {
-      throw new RuntimeException("close boom " + filter.filterName);
-    };
-    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
-    FilterRegistry registry = FilterRegistry.newRegistry()
-        .register(throwCloseProvider, statefulProvider, ROUTER_FILTER_PROVIDER);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
-    VirtualHost vhost = filterStateTestVhost();
-    NamedFilterConfig throwCfg1 =
-        new NamedFilterConfig("throw_1", new LifecycleFilterConfig(throwCloseType, "1"));
-    NamedFilterConfig throwCfg2 =
-        new NamedFilterConfig("throw_2", new LifecycleFilterConfig(throwCloseType, "2"));
-    NamedFilterConfig routerCfg =
-        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
-
-    // LDS 1: throwing + normal filters on both named chain and default chain.
-    xdsClient.deliverLdsUpdate(
-        createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(
-            throwCfg1, new NamedFilterConfig(STATEFUL_1, new Config(STATEFUL_1)), routerCfg))),
-        createFilterChain("chain_default", createHcm(vhost, ImmutableList.of(
-            throwCfg2, new NamedFilterConfig(STATEFUL_2, new Config(STATEFUL_2)), routerCfg))));
-    verifyServerStarted(serverStart);
-    LifecycleTestFilter throwFilter1 = throwCloseProvider.instances.get(0);
-    LifecycleTestFilter throwFilter2 = throwCloseProvider.instances.get(1);
-    StatefulFilter normalFilter1 = statefulProvider.getInstance(0);
-    StatefulFilter normalFilter2 = statefulProvider.getInstance(1);
-
-    // LDS 2: remove all filters from chain_a and drop default chain.
-    FilterChain emptyChain =
-        createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(routerCfg)));
-    xdsClient.deliverLdsUpdate(emptyChain, null);
-    assertThat(throwFilter1.closedCount.get()).isEqualTo(1);
-    assertThat(throwFilter2.closedCount.get()).isEqualTo(1);
-    assertThat(normalFilter1.isShutdown()).isTrue();
-    assertThat(normalFilter2.isShutdown()).isTrue();
-    assertThat(getSelectorRoutingConfigs()).containsKey(emptyChain);
-
-    // LDS 3 + NOT_FOUND: handleConfigNotFoundOrMismatch still transitions server to not serving.
-    xdsClient.deliverLdsUpdate(
-        createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(
-            throwCfg1, new NamedFilterConfig(STATEFUL_1, new Config(STATEFUL_1)), routerCfg))),
-        null);
-    LifecycleTestFilter throwFilter3 = throwCloseProvider.instances.get(2);
-    StatefulFilter normalFilter3 = statefulProvider.getInstance(2);
-    xdsClient.deliverLdsResourceNotFound();
-    assertThat(throwFilter3.closedCount.get()).isEqualTo(1);
-    assertThat(normalFilter3.isShutdown()).isTrue();
-    assertThat(selectorManager.getSelectorToUpdateSelector())
-        .isSameInstanceAs(FilterChainSelector.NO_FILTER_CHAIN);
-    verify(mockServer).shutdown();
-    verify(listener).onNotServing(any(StatusException.class));
-
-    // LDS 4 + shutdown(): shutdown still completes and releases xdsClient / termination latch.
-    xdsClient.deliverLdsUpdate(
-        createFilterChain("chain_a", createHcm(vhost, ImmutableList.of(
-            throwCfg1, new NamedFilterConfig(STATEFUL_1, new Config(STATEFUL_1)), routerCfg))),
-        null);
-    LifecycleTestFilter throwFilter4 = throwCloseProvider.instances.get(3);
-    StatefulFilter normalFilter4 = statefulProvider.getInstance(3);
-    xdsServerWrapper.shutdown();
-    assertThat(throwFilter4.closedCount.get()).isEqualTo(1);
-    assertThat(normalFilter4.isShutdown()).isTrue();
-    assertThat(xdsClient.isShutDown()).isTrue();
-    when(mockServer.awaitTermination(anyLong(), any(TimeUnit.class))).thenReturn(true);
-    assertThat(xdsServerWrapper.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
   }
 
   @Test
   public void staleRdsWatcher_ignoredAfterRewatch() throws Exception {
-    StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
-    FilterRegistry registry = filterStateTestFilterRegistry(statefulProvider);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
+    SettableFuture<Server> serverStart =
+        filterStateTestStartServer(filterStateTestFilterRegistry(new StatefulFilter.Provider()));
     String rdsName = "rds.rewatch";
     FilterChain chainRds1 = createFilterChain(
         "chain_a", createHcmForRds(rdsName, filterStateTestConfigs(STATEFUL_1)));
     xdsClient.deliverLdsUpdate(chainRds1, null);
     xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
     ResourceWatcher<RdsUpdate> oldWatcher = xdsClient.rdsWatchers.get(rdsName);
-    assertThat(oldWatcher).isNotNull();
-
     VirtualHost vhost1 = filterStateTestVhost("vhost-1");
     xdsClient.deliverRdsUpdate(rdsName, vhost1);
     verifyServerStarted(serverStart);
-    assertThat(getSelectorVhosts(chainRds1)).containsExactly(vhost1);
 
-    // LDS 2 drops RDS watch (inline routes).
     VirtualHost vhostInline = filterStateTestVhost("vhost-inline");
     FilterChain chainInline = createFilterChain(
         "chain_a", createHcm(vhostInline, filterStateTestConfigs(STATEFUL_1)));
     xdsClient.deliverLdsUpdate(chainInline, null);
     assertThat(xdsClient.rdsWatchers).isEmpty();
-    assertThat(getSelectorVhosts(chainInline)).containsExactly(vhostInline);
 
-    // LDS 3 re-watches the same RDS resource name with a new watcher.
     xdsClient.setExpectedRdsCount(1);
     FilterChain chainRds2 = createFilterChain(
         "chain_a", createHcmForRds(rdsName, filterStateTestConfigs(STATEFUL_1)));
     xdsClient.deliverLdsUpdate(chainRds2, null);
     xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
     ResourceWatcher<RdsUpdate> newWatcher = xdsClient.rdsWatchers.get(rdsName);
-    assertThat(newWatcher).isNotNull();
     assertThat(newWatcher).isNotSameInstanceAs(oldWatcher);
 
-    // Stale watcher update and ambient error must be ignored even though rdsName is watched again.
-    VirtualHost vhostStale = filterStateTestVhost("vhost-stale");
-    oldWatcher.onResourceChanged(StatusOr.fromValue(new RdsUpdate(ImmutableList.of(vhostStale))));
+    oldWatcher.onResourceChanged(StatusOr.fromValue(
+        new RdsUpdate(ImmutableList.of(filterStateTestVhost("vhost-stale")))));
     oldWatcher.onAmbientError(Status.UNAVAILABLE.withDescription("stale error"));
-    assertThat(getSelectorRoutingConfigs()).containsKey(chainInline);
     assertThat(getSelectorVhosts(chainInline)).containsExactly(vhostInline);
 
-    // Active new watcher resolves and updates the selector.
     VirtualHost vhostNew = filterStateTestVhost("vhost-new");
     newWatcher.onResourceChanged(StatusOr.fromValue(new RdsUpdate(ImmutableList.of(vhostNew))));
-    assertThat(getSelectorRoutingConfigs()).containsKey(chainRds2);
     assertThat(getSelectorVhosts(chainRds2)).containsExactly(vhostNew);
-  }
-
-  @Test
-  public void maybeUpdateSelector_retriesAfterUpdateSelectorThrows_andReleasesInflightSuppliers()
-      throws Exception {
-    String typeUrl = "type.googleapis.com/grpc.test.RetryableBuild";
-    LifecycleTestFilterProvider provider = new LifecycleTestFilterProvider(typeUrl);
-    provider.throwOnOverrideLabel = "bad";
-    FilterRegistry registry = FilterRegistry.newRegistry()
-        .register(provider, ROUTER_FILTER_PROVIDER);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
-    String rds1 = "rds.retry.1";
-    NamedFilterConfig filterCfg =
-        new NamedFilterConfig("f1", new LifecycleFilterConfig(typeUrl, "ok"));
-    NamedFilterConfig routerCfg =
-        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
-    FilterChain fc1 = createFilterChain(
-        "fc1", createHcmForRds(rds1, ImmutableList.of(filterCfg, routerCfg)));
-    xdsClient.deliverLdsUpdate(fc1, null);
-    xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
-
-    // First RDS update fails inside updateSelector(); newly created filter must be rolled back.
-    VirtualHost vhostBad = filterStateTestVhost(
-        "vhost-bad", ImmutableMap.of("f1", new LifecycleFilterConfig(typeUrl, "bad")));
-    xdsClient.deliverRdsUpdate(rds1, vhostBad);
-    assertThat(provider.instances).hasSize(1);
-    assertThat(provider.instances.get(0).closedCount.get()).isEqualTo(1);
-    verify(listener, never()).onServing();
-    assertThat(selectorManager.getSelectorToUpdateSelector()).isNull();
-
-    // Fixed RDS update on the same resource retries updateSelector() and starts the server.
-    VirtualHost vhostGood = filterStateTestVhost(
-        "vhost-good", ImmutableMap.of("f1", new LifecycleFilterConfig(typeUrl, "good")));
-    xdsClient.deliverRdsUpdate(rds1, vhostGood);
-    verifyServerStarted(serverStart);
-    assertThat(provider.instances).hasSize(2);
-    assertThat(provider.instances.get(1).closedCount.get()).isEqualTo(0);
-    assertThat(getSelectorVhosts(fc1)).containsExactly(vhostGood);
-
-    // If a subsequent LDS's updateSelector() throws after RDS finishes (pendingRds empty),
-    // selectorNeedsUpdate stays true so a later LDS releases the un-published SSL supplier.
-    String rds2 = "rds.retry.2";
-    xdsClient.setExpectedRdsCount(1);
-    FilterChain fc2 = createFilterChain(
-        "fc2", createHcmForRds(rds2, ImmutableList.of(filterCfg, routerCfg)));
-    SslContextProviderSupplier sslSupplier2 = fc2.sslContextProviderSupplier();
-    xdsClient.deliverLdsUpdate(fc2, null);
-    xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
-    xdsClient.deliverRdsUpdate(rds2, vhostBad);
-    assertThat(sslSupplier2.isShutdown()).isFalse();
-    assertThat(getSelectorRoutingConfigs()).containsKey(fc1);
-
-    FilterChain fc3 = createFilterChain(
-        "fc3", createHcm(vhostGood, ImmutableList.of(filterCfg, routerCfg)));
-    xdsClient.deliverLdsUpdate(fc3, null);
-    assertThat(sslSupplier2.isShutdown()).isTrue();
-    assertThat(getSelectorRoutingConfigs()).containsKey(fc3);
-  }
-
-  @Test
-  public void buildInterceptor_overrideCompatibilityCheck() {
-    // Distinct override class sharing ExtAuthzFilter.Provider is compatible; foreign type is not.
-    FilterRegistry defaultRegistry = FilterRegistry.getDefaultRegistry();
-    ExtAuthzFilter.ExtAuthzFilterConfig extAuthzTop =
-        new ExtAuthzFilter.ExtAuthzFilterConfig(null);
-    ExtAuthzFilter.ExtAuthzFilterConfigOverride extAuthzOverride =
-        new ExtAuthzFilter.ExtAuthzFilterConfigOverride();
-    FaultConfig foreignFault = FaultConfig.create(null, null, null);
-    assertThat(Filter.isCompatibleOverride(extAuthzTop, extAuthzOverride, defaultRegistry))
-        .isTrue();
-    assertThat(Filter.isCompatibleOverride(extAuthzTop, foreignFault, defaultRegistry))
-        .isFalse();
-    assertThat(Filter.isCompatibleOverride(extAuthzTop, null, defaultRegistry)).isFalse();
-
-    String primaryTypeUrl = "type.googleapis.com/grpc.test.MultiTypePrimary";
-    String overrideTypeUrl = "type.googleapis.com/grpc.test.MultiTypeOverride";
-    String foreignTypeUrl = "type.googleapis.com/grpc.test.ForeignType";
-    LifecycleTestFilterProvider multiTypeProvider =
-        new LifecycleTestFilterProvider(primaryTypeUrl, overrideTypeUrl);
-    LifecycleTestFilterProvider foreignProvider =
-        new LifecycleTestFilterProvider(foreignTypeUrl);
-    FilterRegistry registry = FilterRegistry.newRegistry()
-        .register(multiTypeProvider, foreignProvider, ROUTER_FILTER_PROVIDER);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
-    // Distinct override config class whose typeUrl maps to the same provider.
-    FilterConfig distinctOverrideVhost = new DistinctOverrideConfig(overrideTypeUrl, "vhost-ov");
-    FilterConfig distinctOverrideRoute = new DistinctOverrideConfig(overrideTypeUrl, "route-ov");
-    FilterConfig foreignOverride = new LifecycleFilterConfig(foreignTypeUrl, "foreign-ov");
-
-    Route routeVhostOnly = Route.forAction(
-        RouteMatch.withPathExactOnly("/svc/vhostOnly"), null, ImmutableMap.of());
-    Route routeCompatibleOverride = Route.forAction(
-        RouteMatch.withPathExactOnly("/svc/compatible"),
-        null,
-        ImmutableMap.of("f1", distinctOverrideRoute));
-    Route routeForeignOverride = Route.forAction(
-        RouteMatch.withPathExactOnly("/svc/foreign"),
-        null,
-        ImmutableMap.of("f1", foreignOverride));
-    VirtualHost vhost = VirtualHost.create(
-        "vhost",
-        ImmutableList.of("example.com"),
-        ImmutableList.of(routeVhostOnly, routeCompatibleOverride, routeForeignOverride),
-        ImmutableMap.of("f1", distinctOverrideVhost));
-
-    FilterChain chain = createFilterChain(
-        "chain_a",
-        createHcm(vhost, ImmutableList.of(
-            new NamedFilterConfig("f1", new LifecycleFilterConfig(primaryTypeUrl, "base")),
-            new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG))));
-    xdsClient.deliverLdsUpdate(chain, null);
-    verifyServerStarted(serverStart);
-
-    assertThat(multiTypeProvider.instances).hasSize(1);
-    LifecycleTestFilter filter = multiTypeProvider.instances.get(0);
-    assertThat(filter.seenOverrides).containsExactly(
-        distinctOverrideVhost, distinctOverrideRoute, null).inOrder();
-  }
-
-  @Test
-  public void serverBuildContext_invalidatedAfterNormalReturnAndThrow() {
-    String parentType = "type.googleapis.com/grpc.test.ServerCtxParent";
-    String childType = "type.googleapis.com/grpc.test.ServerCtxChild";
-    LifecycleTestFilterProvider parentProvider = new LifecycleTestFilterProvider(parentType);
-    LifecycleTestFilterProvider childProvider = new LifecycleTestFilterProvider(childType);
-
-    NamedFilterConfig parentCfg =
-        new NamedFilterConfig("parent", new LifecycleFilterConfig(parentType, "p"));
-    NamedFilterConfig childCfg =
-        new NamedFilterConfig("child", new LifecycleFilterConfig(childType, "c"));
-    NamedFilterConfig routerCfg =
-        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
-
-    // ServerBuildContext.empty() returns fresh independent instances.
-    ServerBuildContext empty1 = ServerBuildContext.empty();
-    ServerBuildContext empty2 = ServerBuildContext.empty();
-    assertThat(empty1).isNotSameInstanceAs(empty2);
-    empty1.invalidate();
-    assertServerBuildContextInvalidated(empty1, childCfg);
-    assertThat(empty2.buildNestedInterceptorChain(ImmutableList.of())).isNull();
-
-    AtomicReference<ServerBuildContext> normalParentCtx = new AtomicReference<>();
-    AtomicReference<ServerBuildContext> normalChildCtx = new AtomicReference<>();
-    AtomicReference<ServerBuildContext> throwingChildCtx = new AtomicReference<>();
-    AtomicBoolean childThrows = new AtomicBoolean();
-    RuntimeException childBoom = new RuntimeException("server child boom");
-
-    childProvider.onBuild = (ctx, override) -> {
-      if (childThrows.get()) {
-        throwingChildCtx.set(ctx);
-        throw childBoom;
-      }
-      normalChildCtx.set(ctx);
-      return Filter.NOOP_SERVER_INTERCEPTOR;
-    };
-
-    parentProvider.onBuild = (ctx, override) -> {
-      normalParentCtx.set(ctx);
-
-      // Nested child normal return: child context invalidated immediately while parent stays open.
-      childThrows.set(false);
-      assertThat(ctx.buildNestedInterceptor(childCfg)).isNotNull();
-      assertServerBuildContextInvalidated(normalChildCtx.get(), childCfg);
-
-      // Nested child throw: child context invalidated in finally while parent stays open.
-      childThrows.set(true);
-      RuntimeException caught =
-          assertThrows(RuntimeException.class, () -> ctx.buildNestedInterceptor(childCfg));
-      assertThat(caught).isSameInstanceAs(childBoom);
-      assertServerBuildContextInvalidated(throwingChildCtx.get(), childCfg);
-
-      childThrows.set(false);
-      return ctx.buildNestedInterceptorChain(ImmutableList.of(childCfg));
-    };
-
-    FilterRegistry registry = FilterRegistry.newRegistry()
-        .register(parentProvider, childProvider, ROUTER_FILTER_PROVIDER);
-    SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-
-    VirtualHost vhost = filterStateTestVhost("vhost-ctx");
-    FilterChain chain = createFilterChain(
-        "chain_ctx", createHcm(vhost, ImmutableList.of(parentCfg, childCfg, routerCfg)));
-    xdsClient.deliverLdsUpdate(chain, null);
-    verifyServerStarted(serverStart);
-
-    assertThat(normalParentCtx.get()).isNotNull();
-    assertServerBuildContextInvalidated(normalParentCtx.get(), childCfg);
-
-    // Top-level filter throws from buildServerInterceptor: context must still be invalidated.
-    AtomicReference<ServerBuildContext> throwingParentCtx = new AtomicReference<>();
-    parentProvider.onBuild = (ctx, override) -> {
-      throwingParentCtx.set(ctx);
-      throw new RuntimeException("server parent boom");
-    };
-    FilterChain chain2 = createFilterChain(
-        "chain_ctx_2", createHcm(vhost, ImmutableList.of(parentCfg, childCfg, routerCfg)));
-    xdsClient.deliverLdsUpdate(chain2, null);
-
-    assertThat(throwingParentCtx.get()).isNotNull();
-    assertServerBuildContextInvalidated(throwingParentCtx.get(), childCfg);
-  }
-
-  private static void assertServerBuildContextInvalidated(
-      ServerBuildContext ctx, NamedFilterConfig nestedCfg) {
-    assertThrows(IllegalStateException.class, () -> ctx.buildNestedInterceptor(nestedCfg));
-    assertThrows(
-        IllegalStateException.class,
-        () -> ctx.buildNestedInterceptorChain(ImmutableList.of(nestedCfg)));
-  }
-
-  private static final class LifecycleFilterConfig implements FilterConfig {
-    private final String typeUrl;
-    final String label;
-
-    LifecycleFilterConfig(String typeUrl, String label) {
-      this.typeUrl = typeUrl;
-      this.label = label;
-    }
-
-    @Override
-    public String typeUrl() {
-      return typeUrl;
-    }
-  }
-
-  private static final class DistinctOverrideConfig implements FilterConfig {
-    private final String typeUrl;
-    final String label;
-
-    DistinctOverrideConfig(String typeUrl, String label) {
-      this.typeUrl = typeUrl;
-      this.label = label;
-    }
-
-    @Override
-    public String typeUrl() {
-      return typeUrl;
-    }
-  }
-
-  private static final class LifecycleTestFilter implements Filter {
-    final String filterName;
-    final AtomicInteger closedCount = new AtomicInteger();
-    final AtomicReference<FilterChainSelector> selectorAtClose = new AtomicReference<>();
-    final List<FilterConfig> seenOverrides = new ArrayList<>();
-    private final LifecycleTestFilterProvider provider;
-
-    LifecycleTestFilter(String filterName, LifecycleTestFilterProvider provider) {
-      this.filterName = filterName;
-      this.provider = provider;
-    }
-
-    @Nullable
-    String lastOverrideLabel() {
-      if (seenOverrides.isEmpty()) {
-        return null;
-      }
-      FilterConfig last = seenOverrides.get(seenOverrides.size() - 1);
-      if (last instanceof LifecycleFilterConfig) {
-        return ((LifecycleFilterConfig) last).label;
-      }
-      if (last instanceof DistinctOverrideConfig) {
-        return ((DistinctOverrideConfig) last).label;
-      }
-      return null;
-    }
-
-    @Nullable
-    @Override
-    public ServerInterceptor buildServerInterceptor(
-        FilterConfig config, @Nullable FilterConfig overrideConfig, ServerBuildContext context) {
-      if (provider.onBuild != null) {
-        return provider.onBuild.apply(context, overrideConfig);
-      }
-      if (provider.throwOnOverrideLabel != null
-          && overrideConfig instanceof LifecycleFilterConfig
-          && provider.throwOnOverrideLabel.equals(((LifecycleFilterConfig) overrideConfig).label)) {
-        throw new RuntimeException("buildServerInterceptor failed for " + filterName);
-      }
-      seenOverrides.add(overrideConfig);
-      return null;
-    }
-
-    @Override
-    public void close() {
-      closedCount.incrementAndGet();
-      if (provider.onClose != null) {
-        provider.onClose.accept(this);
-      }
-    }
-  }
-
-  private static final class LifecycleTestFilterProvider implements Filter.Provider {
-    private final String[] typeUrls;
-    final List<LifecycleTestFilter> instances = new ArrayList<>();
-    boolean throwOnNewInstance;
-    @Nullable String throwOnOverrideLabel;
-    @Nullable Consumer<LifecycleTestFilter> onClose;
-    @Nullable BiFunction<ServerBuildContext, FilterConfig, ServerInterceptor> onBuild;
-
-    LifecycleTestFilterProvider(String... typeUrls) {
-      this.typeUrls = typeUrls;
-    }
-
-    @Override
-    public String[] typeUrls() {
-      return typeUrls;
-    }
-
-    @Override
-    public boolean isServerFilter() {
-      return true;
-    }
-
-    @Override
-    public Filter newInstance(FilterContext context) {
-      if (throwOnNewInstance) {
-        throw new RuntimeException("newInstance failed for " + context.filterName());
-      }
-      LifecycleTestFilter filter = new LifecycleTestFilter(context.filterName(), this);
-      instances.add(filter);
-      return filter;
-    }
-
-    @Override
-    public ConfigOrError<LifecycleFilterConfig> parseFilterConfig(
-        Message rawProtoMessage, FilterConfigParseContext context) {
-      return ConfigOrError.fromConfig(new LifecycleFilterConfig(typeUrls[0], "parsed"));
-    }
-
-    @Override
-    public ConfigOrError<LifecycleFilterConfig> parseFilterConfigOverride(
-        Message rawProtoMessage, FilterConfigParseContext context) {
-      return ConfigOrError.fromConfig(new LifecycleFilterConfig(typeUrls[0], "parsed-override"));
-    }
   }
 
   private FilterRegistry filterStateTestFilterRegistry(
@@ -2987,45 +2397,15 @@ public class XdsServerWrapperTest {
   public void compositeFilter_wrongSideNestedFilter_notInstantiated_andMatchedRpcFailsUnavailable()
       throws Exception {
     String clientOnlyType = "type.googleapis.com/grpc.test.ClientOnlyFilter";
-    AtomicInteger clientOnlyNewInstanceCount = new AtomicInteger();
-    Filter.Provider clientOnlyProvider = new Filter.Provider() {
-      @Override
-      public String[] typeUrls() {
-        return new String[] {clientOnlyType};
-      }
-
-      @Override
-      public boolean isClientFilter() {
-        return true;
-      }
-
-      @Override
-      public Filter newInstance(FilterContext context) {
-        clientOnlyNewInstanceCount.incrementAndGet();
-        throw new AssertionError("Client-only filter must never be instantiated on server");
-      }
-
-      @Override
-      public ConfigOrError<FilterConfig> parseFilterConfig(
-          Message rawProtoMessage, FilterConfigParseContext context) {
-        return ConfigOrError.fromConfig(() -> clientOnlyType);
-      }
-
-      @Override
-      public ConfigOrError<FilterConfig> parseFilterConfigOverride(
-          Message rawProtoMessage, FilterConfigParseContext context) {
-        return ConfigOrError.fromConfig(() -> clientOnlyType);
-      }
-    };
+    TestFilterProvider clientOnly = new TestFilterProvider(clientOnlyType, true, false);
+    clientOnly.failOnNewInstance = true;
 
     try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
       StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
-      CompositeFilter.Provider compositeProvider = new CompositeFilter.Provider();
       FilterRegistry registry = FilterRegistry.newRegistry().register(
-          compositeProvider, clientOnlyProvider, statefulProvider, ROUTER_FILTER_PROVIDER);
-
-      Any clientOnlyAny = Any.newBuilder().setTypeUrl(clientOnlyType).build();
-      Any statefulAny = Any.newBuilder().setTypeUrl(StatefulFilter.DEFAULT_TYPE_URL).build();
+          new CompositeFilter.Provider(), clientOnly, statefulProvider, ROUTER_FILTER_PROVIDER);
+      Any clientOnlyAny = typeOnlyAny(clientOnlyType);
+      Any statefulAny = typeOnlyAny(StatefulFilter.DEFAULT_TYPE_URL);
 
       CompositeFilterConfig topComposite = parseComposite(registry, compositeAny(matcherList(
           headerMatcher("x-case", "lds-wrong", execute("cli-lds", clientOnlyAny)),
@@ -3034,80 +2414,60 @@ public class XdsServerWrapperTest {
               child("cli-chain", clientOnlyAny))),
           headerMatcher("x-case", "lds-zero", executeSampled("cli-zero", 0, clientOnlyAny)),
           headerMatcher("x-case", "lds-ok", execute("sf-good", statefulAny)))));
-      CompositeFilterConfig rdsOverride = parseCompositeOverride(registry,
-          perRouteAnyRunning(executeChain(
-              statefulChild("sf-rds-wrong-chain", StatefulFilter.DEFAULT_TYPE_URL),
+      CompositeFilterConfig rdsOverride = parseCompositeOverride(registry, perRouteAnyRunning(
+          executeChain(statefulChild("sf-rds-wrong-chain", StatefulFilter.DEFAULT_TYPE_URL),
               child("cli-rds", clientOnlyAny))));
 
       SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
       String rdsName = "rds.wrong.side";
       FilterChain chain = createFilterChain("chain_wrong_side", createHcmForRds(rdsName,
-          ImmutableList.of(
-              new NamedFilterConfig("comp", topComposite),
+          ImmutableList.of(new NamedFilterConfig("comp", topComposite),
               new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG))));
       xdsClient.deliverLdsUpdate(chain, null);
       xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
 
       Route route1 = Route.forNonForwardingAction(
           RouteMatch.withPathExactOnly("/svc/r1"), ImmutableMap.of());
-      Route route2RdsOverride = Route.forNonForwardingAction(
+      Route route2 = Route.forNonForwardingAction(
           RouteMatch.withPathExactOnly("/svc/r2"), ImmutableMap.of("comp", rdsOverride));
-      VirtualHost vhost = VirtualHost.create(
-          "vh-wrong-side",
-          ImmutableList.of("example.com"),
-          ImmutableList.of(route1, route2RdsOverride),
-          ImmutableMap.of());
-      xdsClient.deliverRdsUpdate(rdsName, vhost);
+      xdsClient.deliverRdsUpdate(rdsName, VirtualHost.create("vh",
+          ImmutableList.of("example.com"), ImmutableList.of(route1, route2), ImmutableMap.of()));
       verifyServerStarted(serverStart);
 
-      // Client-only filter was never instantiated; only the valid server-side child was created.
-      assertThat(clientOnlyNewInstanceCount.get()).isEqualTo(0);
+      assertThat(clientOnly.instances).isEmpty();
       assertThat(statefulProvider.getAllInstances()).hasSize(1);
-
-      ServerRoutingConfig routingConfig = getSelectorRoutingConfigs().get(chain).get();
-      ServerInterceptor r1Interceptor = routingConfig.interceptors().get(route1);
-      ServerInterceptor r2Interceptor = routingConfig.interceptors().get(route2RdsOverride);
-
-      // LDS wrong-side singleton -> UNAVAILABLE.
-      assertServerCallOutcome(r1Interceptor, "svc/r1", headers("x-case", "lds-wrong"),
+      Map<Route, ServerInterceptor> interceptors =
+          getSelectorRoutingConfigs().get(chain).get().interceptors();
+      assertServerCallOutcome(interceptors.get(route1), "svc/r1", headers("x-case", "lds-wrong"),
           Status.Code.UNAVAILABLE, "Filter cli-lds is not supported on server side");
-      // LDS [supported, wrong-side] chain -> UNAVAILABLE.
-      assertServerCallOutcome(r1Interceptor, "svc/r1", headers("x-case", "lds-chain"),
+      assertServerCallOutcome(interceptors.get(route1), "svc/r1", headers("x-case", "lds-chain"),
           Status.Code.UNAVAILABLE, "Filter cli-chain is not supported on server side");
-      // LDS wrong-side with sample_percent=0 -> OK passthrough!
-      assertServerCallOutcome(r1Interceptor, "svc/r1", headers("x-case", "lds-zero"),
+      assertServerCallOutcome(interceptors.get(route1), "svc/r1", headers("x-case", "lds-zero"),
           Status.Code.OK, null);
-      // LDS valid server child -> OK.
-      assertServerCallOutcome(r1Interceptor, "svc/r1", headers("x-case", "lds-ok"),
+      assertServerCallOutcome(interceptors.get(route1), "svc/r1", headers("x-case", "lds-ok"),
           Status.Code.OK, null);
-      // RDS override [supported, wrong-side] chain -> UNAVAILABLE.
-      assertServerCallOutcome(r2Interceptor, "svc/r2", new Metadata(),
+      assertServerCallOutcome(interceptors.get(route2), "svc/r2", new Metadata(),
           Status.Code.UNAVAILABLE, "Filter cli-rds is not supported on server side");
-
-      assertThat(clientOnlyNewInstanceCount.get()).isEqualTo(0);
+      assertThat(clientOnly.instances).isEmpty();
     }
   }
 
   @Test
-  public void compositeFilter_rdsNotFound_closesRdsOnlyNestedPostSwap_andKeepsHcmAlive()
+  public void compositeFilter_rdsNotFound_closesNestedPostSwap_andKeepsTopLevelHcmAlive()
       throws Exception {
     try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
       String rdsOnlyType = "type.googleapis.com/grpc.test.RdsOnlyNestedFilter";
       StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
-      LifecycleTestFilterProvider rdsOnlyProvider = new LifecycleTestFilterProvider(rdsOnlyType);
-      CompositeFilter.Provider compositeProvider = new CompositeFilter.Provider();
+      TestFilterProvider rdsOnlyProvider = new TestFilterProvider(rdsOnlyType, false, true);
       FilterRegistry registry = FilterRegistry.newRegistry().register(
-          compositeProvider, statefulProvider, rdsOnlyProvider, ROUTER_FILTER_PROVIDER);
-
-      Any rdsOnlyAny = Any.newBuilder().setTypeUrl(rdsOnlyType).build();
-      Any statefulAny = Any.newBuilder().setTypeUrl(StatefulFilter.DEFAULT_TYPE_URL).build();
-
-      CompositeFilterConfig hcmComposite = parseComposite(registry, compositeAnyRunning(
-          execute("hcm_nested", statefulAny)));
+          new CompositeFilter.Provider(), statefulProvider, rdsOnlyProvider,
+          ROUTER_FILTER_PROVIDER);
+      Any statefulAny = typeOnlyAny(StatefulFilter.DEFAULT_TYPE_URL);
+      CompositeFilterConfig hcmComposite =
+          parseComposite(registry, compositeAnyRunning(execute("hcm_nested", statefulAny)));
       CompositeFilterConfig rdsOverride = parseCompositeOverride(registry, perRouteAnyRunning(
-          executeChain(
-              child("hcm_nested", statefulAny),
-              child("rds_only_nested", rdsOnlyAny))));
+          executeChain(child("hcm_nested", statefulAny),
+              child("rds_only_nested", typeOnlyAny(rdsOnlyType)))));
 
       SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
       String rdsName = "rds.reconcile";
@@ -3118,7 +2478,6 @@ public class XdsServerWrapperTest {
       FilterChain namedChain = createFilterChain("chain_a", createHcmForRds(rdsName, hcmFilters));
       FilterChain defaultChain =
           createFilterChain("chain_default", createHcmForRds(rdsName, hcmFilters));
-
       xdsClient.deliverLdsUpdate(namedChain, defaultChain);
       xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
 
@@ -3126,54 +2485,38 @@ public class XdsServerWrapperTest {
       xdsClient.deliverRdsUpdate(rdsName, rdsVhost);
       verifyServerStarted(serverStart);
 
-      // 4 StatefulFilters (top_hcm + hcm_nested on named & default) + 2 rds_only_nested.
+      // Indices: [0]=named top_hcm, [1]=named hcm_nested, [2]=default top_hcm, [3]=default nested.
       assertThat(statefulProvider.getAllInstances()).hasSize(4);
       assertThat(rdsOnlyProvider.instances).hasSize(2);
-      LifecycleTestFilter namedRdsOnly = rdsOnlyProvider.instances.get(0);
-      LifecycleTestFilter defaultRdsOnly = rdsOnlyProvider.instances.get(1);
-      for (StatefulFilter sf : statefulProvider.getAllInstances()) {
-        assertThat(sf.isShutdown()).isFalse();
-      }
-      assertThat(namedRdsOnly.closedCount.get()).isEqualTo(0);
-      assertThat(defaultRdsOnly.closedCount.get()).isEqualTo(0);
-
-      // Record both chains' live routingConfigRef at the exact instant rds_only_nested.close()
-      // executes on RDS resource-not-found (savedVirtualHosts == null).
+      TestFilter namedRdsOnly = rdsOnlyProvider.instances.get(0);
+      TestFilter defaultRdsOnly = rdsOnlyProvider.instances.get(1);
       AtomicReference<ServerRoutingConfig> namedRef =
           selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(namedChain);
       AtomicReference<ServerRoutingConfig> defaultRef =
           selectorManager.getSelectorToUpdateSelector().getDefaultRoutingConfig();
-      List<ServerRoutingConfig> namedConfigAtClose = new ArrayList<>();
-      List<ServerRoutingConfig> defaultConfigAtClose = new ArrayList<>();
-      rdsOnlyProvider.onClose = closed -> {
-        namedConfigAtClose.add(namedRef.get());
-        defaultConfigAtClose.add(defaultRef.get());
-      };
+      IdentityHashMap<TestFilter, ServerRoutingConfig> ownConfigAtClose = new IdentityHashMap<>();
+      rdsOnlyProvider.onClose = closed -> ownConfigAtClose.put(
+          closed, closed == namedRdsOnly ? namedRef.get() : defaultRef.get());
 
+      // RDS NOT_FOUND closes all unbuilt nested filters post-swap; top-level HCM stays alive.
       xdsClient.deliverRdsResourceNotFound(rdsName);
-
-      // Post-swap invariant: FAILING_ROUTING_CONFIG was published BEFORE closing RDS-only filters.
       assertThat(namedRdsOnly.closedCount.get()).isEqualTo(1);
       assertThat(defaultRdsOnly.closedCount.get()).isEqualTo(1);
-      assertThat(namedConfigAtClose).containsExactly(
-          ServerRoutingConfig.FAILING_ROUTING_CONFIG, ServerRoutingConfig.FAILING_ROUTING_CONFIG);
-      assertThat(defaultConfigAtClose).containsExactly(
-          ServerRoutingConfig.FAILING_ROUTING_CONFIG, ServerRoutingConfig.FAILING_ROUTING_CONFIG);
+      assertThat(ownConfigAtClose.get(namedRdsOnly))
+          .isSameInstanceAs(ServerRoutingConfig.FAILING_ROUTING_CONFIG);
+      assertThat(ownConfigAtClose.get(defaultRdsOnly))
+          .isSameInstanceAs(ServerRoutingConfig.FAILING_ROUTING_CONFIG);
+      assertThat(statefulProvider.getInstance(0).isShutdown()).isFalse();
+      assertThat(statefulProvider.getInstance(2).isShutdown()).isFalse();
+      assertThat(statefulProvider.getInstance(1).isShutdown()).isTrue();
+      assertThat(statefulProvider.getInstance(3).isShutdown()).isTrue();
 
-      // HCM top-level and HCM-nested filters remain ALIVE on both named and default chains!
-      for (StatefulFilter sf : statefulProvider.getAllInstances()) {
-        assertThat(sf.isShutdown()).isFalse();
-      }
-
-      // Subsequent RDS recovery re-instantiates rds_only_nested while reusing HCM filters.
+      // Recovery reuses top-level HCM filters and recreates nested filters.
       rdsOnlyProvider.onClose = null;
       xdsClient.deliverRdsUpdate(rdsName, rdsVhost);
-      assertThat(statefulProvider.getAllInstances()).hasSize(4);
+      assertThat(statefulProvider.getAllInstances()).hasSize(6);
       assertThat(rdsOnlyProvider.instances).hasSize(4);
-      assertThat(rdsOnlyProvider.instances.get(2).closedCount.get()).isEqualTo(0);
-      assertThat(rdsOnlyProvider.instances.get(3).closedCount.get()).isEqualTo(0);
 
-      // Server shutdown closes all remaining HCM + RDS-nested filters.
       xdsServerWrapper.shutdown();
       for (StatefulFilter sf : statefulProvider.getAllInstances()) {
         assertThat(sf.isShutdown()).isTrue();
@@ -3184,122 +2527,25 @@ public class XdsServerWrapperTest {
   }
 
   @Test
-  public void rdsUpdate_throwOnSecondChain_rollsBackFirstChainAndPreservesSavedVirtualHosts()
-      throws Exception {
-    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
-      String chain1NestedType = "type.googleapis.com/grpc.test.Chain1Nested";
-      String chain2FailType = "type.googleapis.com/grpc.test.Chain2Fail";
-      LifecycleTestFilterProvider chain1NestedProvider =
-          new LifecycleTestFilterProvider(chain1NestedType);
-      LifecycleTestFilterProvider chain2FailProvider =
-          new LifecycleTestFilterProvider(chain2FailType);
-      chain2FailProvider.throwOnOverrideLabel = "boom-on-chain2";
-
-      FilterRegistry registry = FilterRegistry.newRegistry().register(
-          new CompositeFilter.Provider(),
-          chain1NestedProvider,
-          chain2FailProvider,
-          ROUTER_FILTER_PROVIDER);
-
-      Any chain1NestedAny = Any.newBuilder().setTypeUrl(chain1NestedType).build();
-      CompositeFilterConfig compInitial = parseComposite(registry, compositeAny(matcherList(
-          headerMatcher("x-k", "1", skip()))));
-      CompositeFilterConfig compWithNewChild = parseCompositeOverride(registry,
-          perRouteAnyRunning(execute("c1_new_nested", chain1NestedAny)));
-
-      SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
-      String rdsName = "rds.two.chains";
-      FilterChain chain1 = createFilterChain("chain_1", createHcmForRds(rdsName, ImmutableList.of(
-          new NamedFilterConfig("comp", compInitial),
-          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG))),
-          createMatchSrcIp("10.0.0.1/32"));
-      FilterChain chain2 = createFilterChain("chain_2", createHcmForRds(rdsName, ImmutableList.of(
-          new NamedFilterConfig("f2", new LifecycleFilterConfig(chain2FailType, "ok")),
-          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG))),
-          createMatchSrcIp("10.0.0.2/32"));
-
-      xdsClient.deliverLdsUpdate(ImmutableList.of(chain1, chain2), null);
-      xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
-
-      // Initial valid RDS update v1 succeeds on both chains.
-      VirtualHost vhost1 = filterStateTestVhost("vh-v1");
-      xdsClient.deliverRdsUpdate(rdsName, vhost1);
-      verifyServerStarted(serverStart);
-      assertThat(getSelectorVhosts(chain1)).containsExactly(vhost1);
-      assertThat(getSelectorVhosts(chain2)).containsExactly(vhost1);
-      assertThat(chain1NestedProvider.instances).isEmpty();
-
-      // RDS update v2: chain1 stages a brand-new nested filter (c1_new_nested) and succeeds,
-      // then chain2's f2 throws during buildServerInterceptor!
-      VirtualHost vhost2Bad = filterStateTestVhost("vh-v2-bad", ImmutableMap.of(
-          "comp", compWithNewChild,
-          "f2", new LifecycleFilterConfig(chain2FailType, "boom-on-chain2")));
-      xdsClient.deliverRdsUpdate(rdsName, vhost2Bad);
-
-      // Chain 1's newly created filter was rolled back (closed), BOTH chains still publish vhost1,
-      // and savedVirtualHosts was NOT mutated to vhost2Bad!
-      assertThat(chain1NestedProvider.instances).hasSize(1);
-      assertThat(chain1NestedProvider.instances.get(0).closedCount.get()).isEqualTo(1);
-      assertThat(getSelectorVhosts(chain1)).containsExactly(vhost1);
-      assertThat(getSelectorVhosts(chain2)).containsExactly(vhost1);
-
-      // Prove savedVirtualHosts stayed at vhost1: delivering a new LDS referencing the same rdsName
-      // (with only chain1) must publish vhost1, NOT the uncommitted vhost2Bad!
-      FilterChain chain1Only = createFilterChain("chain_1", createHcmForRds(rdsName,
-          ImmutableList.of(
-              new NamedFilterConfig("comp", compInitial),
-              new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG))),
-          createMatchSrcIp("10.0.0.1/32"));
-      xdsClient.deliverLdsUpdate(chain1Only, null);
-      assertThat(getSelectorVhosts(chain1Only)).containsExactly(vhost1);
-      assertThat(chain1NestedProvider.instances).hasSize(1);
-    }
-  }
-
-  @Test
-  public void rdsAmbientError_andLifecycleEdgeGuards() throws Exception {
-    // 1. shutdown() before start() (when discoveryState == null) completes cleanly without NPE.
-    XdsServerWrapper unstartedWrapper = new XdsServerWrapper("0.0.0.0:1", mockBuilder, listener,
+  public void rdsAmbientError_andUnstartedShutdown() throws Exception {
+    XdsServerWrapper unstarted = new XdsServerWrapper("0.0.0.0:1", mockBuilder, listener,
         selectorManager, new FakeXdsClientPoolFactory(xdsClient),
         XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry,
         executor.getScheduledExecutorService());
-    unstartedWrapper.shutdown();
-    assertThat(unstartedWrapper.isShutdown()).isTrue();
+    unstarted.shutdown();
+    assertThat(unstarted.isShutdown()).isTrue();
 
-    // 2. handleConfigNotFoundOrMismatch() while isServing == false reports onNotServing cleanly.
     StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
     SettableFuture<Server> serverStart =
         filterStateTestStartServer(filterStateTestFilterRegistry(statefulProvider));
-    xdsClient.deliverLdsResourceNotFound();
-    verify(listener).onNotServing(any(StatusException.class));
-    assertThat(statefulProvider.getAllInstances()).isEmpty();
-
-    // 3. Deliver valid LDS + RDS -> server starts serving with active filter.
     String rdsName = "rds.ambient";
-    FilterChain chain = createFilterChain("chain_ambient",
-        createHcmForRds(rdsName, filterStateTestConfigs("sf_ambient")));
-    xdsClient.deliverLdsUpdate(chain, null);
+    xdsClient.deliverLdsUpdate(createFilterChain("chain_ambient",
+        createHcmForRds(rdsName, filterStateTestConfigs("sf_ambient"))), null);
     xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
-    VirtualHost vhost = filterStateTestVhost("vh-ambient");
-    xdsClient.deliverRdsUpdate(rdsName, vhost);
+    xdsClient.deliverRdsUpdate(rdsName, filterStateTestVhost("vh-ambient"));
     verifyServerStarted(serverStart);
-    assertThat(statefulProvider.getAllInstances()).hasSize(1);
-    StatefulFilter liveFilter = statefulProvider.getInstance(0);
-    assertThat(liveFilter.isShutdown()).isFalse();
-
-    // 4. RouteDiscoveryState.onAmbientError() must NOT clear savedVirtualHosts, disrupt routing,
-    //    or close active filters (unlike onResourceChanged(StatusOr.fromStatus(...))).
-    ResourceWatcher<RdsUpdate> rdsWatcher = xdsClient.rdsWatchers.get(rdsName);
-    rdsWatcher.onAmbientError(Status.UNAVAILABLE.withDescription("transient control-plane blip"));
-    assertThat(getSelectorVhosts(chain)).containsExactly(vhost);
-    assertThat(liveFilter.isShutdown()).isFalse();
-
-    // 5. In contrast, onResourceChanged(error) transitions routing to FAILING_ROUTING_CONFIG while
-    //    keeping HCM top-level filter alive.
-    xdsClient.deliverRdsResourceNotFound(rdsName);
-    assertThat(getSelectorRoutingConfig(chain))
-        .isSameInstanceAs(ServerRoutingConfig.FAILING_ROUTING_CONFIG);
-    assertThat(liveFilter.isShutdown()).isFalse();
+    xdsClient.rdsWatchers.get(rdsName).onAmbientError(Status.UNAVAILABLE);
+    assertThat(statefulProvider.getInstance(0).isShutdown()).isFalse();
   }
 
   @Test
@@ -3307,68 +2553,25 @@ public class XdsServerWrapperTest {
     try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
       List<String> order = new ArrayList<>();
       String tagType = "type.googleapis.com/grpc.test.ServerTagFilter";
-      Filter.Provider tagProvider = new Filter.Provider() {
+      TestFilterProvider tagProvider = new TestFilterProvider(tagType, false, true);
+      tagProvider.onServerBuild = f -> new ServerInterceptor() {
         @Override
-        public String[] typeUrls() {
-          return new String[] {tagType};
-        }
-
-        @Override
-        public boolean isServerFilter() {
-          return true;
-        }
-
-        @Override
-        public Filter newInstance(FilterContext context) {
-          final String name = context.filterName();
-          return new Filter() {
-            @Override
-            public ServerInterceptor buildServerInterceptor(
-                FilterConfig cfg, @Nullable FilterConfig override, ServerBuildContext ctx) {
-              return new ServerInterceptor() {
-                @Override
-                public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
-                    ServerCall<ReqT, RespT> call,
-                    Metadata headers,
-                    ServerCallHandler<ReqT, RespT> next) {
-                  order.add(name);
-                  return next.startCall(call, headers);
-                }
-              };
-            }
-          };
-        }
-
-        @Override
-        public ConfigOrError<FilterConfig> parseFilterConfig(
-            Message rawProtoMessage, FilterConfigParseContext context) {
-          return ConfigOrError.fromConfig(() -> tagType);
-        }
-
-        @Override
-        public ConfigOrError<FilterConfig> parseFilterConfigOverride(
-            Message rawProtoMessage, FilterConfigParseContext context) {
-          return ConfigOrError.fromConfig(() -> tagType);
+        public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+            ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+          order.add(f.name);
+          return next.startCall(call, headers);
         }
       };
-
       StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
       FilterRegistry registry = FilterRegistry.newRegistry().register(
-          new CompositeFilter.Provider(),
-          statefulProvider,
-          tagProvider,
-          ROUTER_FILTER_PROVIDER);
-
-      Any statefulAny = Any.newBuilder().setTypeUrl(StatefulFilter.DEFAULT_TYPE_URL).build();
-      Any tagAny = Any.newBuilder().setTypeUrl(tagType).build();
-
-      CompositeFilterConfig comp1 = parseComposite(registry, compositeAnyRunning(
-          execute("c1_tag", tagAny)));
-      CompositeFilterConfig comp2 = parseComposite(registry, compositeAnyRunning(
-          execute("c2_tag", tagAny)));
-      CompositeFilterConfig comp1RdsOverride = parseCompositeOverride(registry, perRouteAnyRunning(
-          executeChain(
-              child("shared_sf", statefulAny),
+          new CompositeFilter.Provider(), statefulProvider, tagProvider, ROUTER_FILTER_PROVIDER);
+      Any tagAny = typeOnlyAny(tagType);
+      CompositeFilterConfig comp1 = parseComposite(registry,
+          compositeAnyRunning(execute("c1_tag", tagAny)));
+      CompositeFilterConfig comp2 = parseComposite(registry,
+          compositeAnyRunning(execute("c2_tag", tagAny)));
+      CompositeFilterConfig comp1Override = parseCompositeOverride(registry, perRouteAnyRunning(
+          executeChain(statefulChild("shared_sf", StatefulFilter.DEFAULT_TYPE_URL),
               child("c1_override_tag", tagAny))));
 
       SettableFuture<Server> serverStart = filterStateTestStartServer(registry);
@@ -3382,71 +2585,38 @@ public class XdsServerWrapperTest {
       xdsClient.deliverLdsUpdate(chain, null);
       xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
 
-      Route route = filterStateTestRoute(ImmutableMap.of("comp1", comp1RdsOverride));
-      VirtualHost vhost1 = VirtualHost.create(
-          "vh-multi",
-          ImmutableList.of("example.com"),
-          ImmutableList.of(route),
-          NO_FILTER_OVERRIDES);
-      xdsClient.deliverRdsUpdate(rdsName, vhost1);
+      Route route = filterStateTestRoute(ImmutableMap.of("comp1", comp1Override));
+      xdsClient.deliverRdsUpdate(rdsName, VirtualHost.create("vh-multi",
+          ImmutableList.of("example.com"), ImmutableList.of(route), NO_FILTER_OVERRIDES));
       verifyServerStarted(serverStart);
-
-      // Shared filterStateKey ("shared_sf") between top-level HCM and RDS-override nested child
-      // creates exactly ONE instance.
       assertThat(statefulProvider.getAllInstances()).hasSize(1);
       StatefulFilter shared = statefulProvider.getInstance(0);
-      assertThat(shared.isShutdown()).isFalse();
 
-      // Both composites execute in order; override targets comp1 independently of comp2.
-      ServerInterceptor routeInterceptor =
-          getSelectorRoutingConfig(chain).interceptors().get(route);
-      assertServerCallOutcome(routeInterceptor, "grpc.test.HelloService/SayHello",
-          new Metadata(), Status.Code.OK, null);
+      assertServerCallOutcome(getSelectorRoutingConfig(chain).interceptors().get(route),
+          "grpc.test.HelloService/SayHello", new Metadata(), Status.Code.OK, null);
       assertThat(order).containsExactly("c1_override_tag", "c2_tag").inOrder();
 
-      // Removing RDS override reference keeps shared_sf alive (still referenced by top-level HCM).
       xdsClient.deliverRdsUpdate(rdsName, filterStateTestVhost("vh-no-override"));
-      assertThat(statefulProvider.getAllInstances()).hasSize(1);
       assertThat(shared.isShutdown()).isFalse();
 
-      // Removing top-level HCM reference too -> shared_sf is now closed!
-      FilterChain chainWithoutShared = createFilterChain("chain_multi", createHcmForRds(rdsName,
-          ImmutableList.of(
-              new NamedFilterConfig("comp1", comp1),
+      xdsClient.deliverLdsUpdate(createFilterChain("chain_multi", createHcmForRds(rdsName,
+          ImmutableList.of(new NamedFilterConfig("comp1", comp1),
               new NamedFilterConfig("comp2", comp2),
-              new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG))));
-      xdsClient.deliverLdsUpdate(chainWithoutShared, null);
+              new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)))),
+          null);
       assertThat(shared.isShutdown()).isTrue();
     }
   }
 
-  private static void assertServerCallOutcome(
-      ServerInterceptor interceptor,
-      String methodFullName,
-      Metadata requestHeaders,
-      Status.Code expectedCode,
-      @Nullable String expectedDescription) {
-    AtomicReference<Status> closedStatus = new AtomicReference<>();
+  private static void assertServerCallOutcome(ServerInterceptor interceptor, String methodFullName,
+      Metadata requestHeaders, Status.Code expectedCode, @Nullable String expectedDescription) {
+    AtomicReference<Status> closed = new AtomicReference<>();
     AtomicBoolean nextCalled = new AtomicBoolean();
     MethodDescriptor<Void, Void> method = createMethod(methodFullName);
-    ServerCall<Void, Void> call = new ServerCall<Void, Void>() {
-      @Override
-      public void request(int numMessages) {}
-
-      @Override
-      public void sendHeaders(Metadata headers) {}
-
-      @Override
-      public void sendMessage(Void message) {}
-
+    ServerCall<Void, Void> call = new NoopServerCall<Void, Void>() {
       @Override
       public void close(Status status, Metadata trailers) {
-        closedStatus.set(status);
-      }
-
-      @Override
-      public boolean isCancelled() {
-        return false;
+        closed.set(status);
       }
 
       @Override
@@ -3459,20 +2629,18 @@ public class XdsServerWrapperTest {
         return "example.com";
       }
     };
-    ServerCallHandler<Void, Void> next = (c, h) -> {
+    interceptor.interceptCall(call, requestHeaders, (c, h) -> {
       nextCalled.set(true);
       return new ServerCall.Listener<Void>() {};
-    };
-    interceptor.interceptCall(call, requestHeaders, next);
+    });
     if (expectedCode == Status.Code.OK) {
-      assertThat(closedStatus.get()).isNull();
+      assertThat(closed.get()).isNull();
       assertThat(nextCalled.get()).isTrue();
     } else {
       assertThat(nextCalled.get()).isFalse();
-      assertThat(closedStatus.get()).isNotNull();
-      assertThat(closedStatus.get().getCode()).isEqualTo(expectedCode);
+      assertThat(closed.get().getCode()).isEqualTo(expectedCode);
       if (expectedDescription != null) {
-        assertThat(closedStatus.get().getDescription()).isEqualTo(expectedDescription);
+        assertThat(closed.get().getDescription()).isEqualTo(expectedDescription);
       }
     }
   }

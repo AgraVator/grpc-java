@@ -21,7 +21,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
 import java.util.Collections;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -32,16 +31,11 @@ final class OnMatch<A> {
   @Nullable private final UnifiedMatcher<A> nestedMatcher;
   @Nullable private final A action;
   private final boolean keepMatching;
-
-  OnMatch(Matcher.OnMatch proto, boolean allowKeepMatching, boolean allowEmptyMatcher,
-      Function<TypedExtensionConfig, A> actionParser) {
+  
+  OnMatch(Matcher.OnMatch proto, Function<TypedExtensionConfig, A> actionParser) {
     this.keepMatching = proto.getKeepMatching();
-    if (!allowKeepMatching && this.keepMatching) {
-      throw new IllegalArgumentException("keep_matching is not permitted");
-    }
     if (proto.hasMatcher()) {
-      this.nestedMatcher = UnifiedMatcher.fromProtoInternal(
-          proto.getMatcher(), allowKeepMatching, allowEmptyMatcher, actionParser);
+      this.nestedMatcher = UnifiedMatcher.fromProtoInternal(proto.getMatcher(), actionParser);
       this.action = null;
     } else if (proto.hasAction()) {
       this.nestedMatcher = null;
@@ -50,7 +44,7 @@ final class OnMatch<A> {
       throw new IllegalArgumentException("OnMatch must have either matcher or action");
     }
   }
-
+  
   MatchResult<A> evaluate(MatchContext context) {
     if (nestedMatcher != null) {
       MatchResult<A> result = nestedMatcher.match(context);
@@ -62,13 +56,5 @@ final class OnMatch<A> {
     return keepMatching
         ? MatchResult.noMatch(Collections.singletonList(action))
         : MatchResult.create(action);
-  }
-
-  void forEachAction(Consumer<A> consumer) {
-    if (nestedMatcher != null) {
-      nestedMatcher.forEachAction(consumer);
-    } else {
-      consumer.accept(action);
-    }
   }
 }

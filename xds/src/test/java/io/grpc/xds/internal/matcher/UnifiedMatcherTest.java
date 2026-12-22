@@ -651,211 +651,103 @@ public class UnifiedMatcherTest {
 
   @Test
   public void absentInput_matchesNothingAndNotPredicateMatches() {
-    TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
-        .setTypedConfig(Any.pack(
-            HttpRequestHeaderMatchInput.newBuilder().setHeaderName("x-missing").build()))
-        .build();
-    Matcher.OnMatch matched = Matcher.OnMatch.newBuilder()
-        .setAction(TypedExtensionConfig.newBuilder().setName("matched"))
-        .build();
-    Matcher.MatcherList.Predicate exactEmpty = Matcher.MatcherList.Predicate.newBuilder()
-        .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
-            .setInput(headerInput)
-            .setValueMatch(StringMatcher.newBuilder().setExact("")))
-        .build();
+    Matcher.MatcherList.Predicate exactEmpty = createHeaderMatchPredicate("x-missing", "");
     Matcher.MatcherList.Predicate regexAll = Matcher.MatcherList.Predicate.newBuilder()
         .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
-            .setInput(headerInput)
+            .setInput(exactEmpty.getSinglePredicate().getInput())
             .setValueMatch(StringMatcher.newBuilder()
                 .setSafeRegex(RegexMatcher.newBuilder().setRegex(".*"))))
         .build();
-    MatchContext emptyContext = MatchContext.newBuilder().setMetadata(new Metadata()).build();
+    MatchContext emptyCtx = MatchContext.newBuilder().setMetadata(new Metadata()).build();
 
     Matcher listMatcher = Matcher.newBuilder()
         .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(exactEmpty).setOnMatch(matched))
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(regexAll).setOnMatch(matched)))
+            .addMatchers(fieldMatcher(exactEmpty, action("matched", false)))
+            .addMatchers(fieldMatcher(regexAll, action("matched", false))))
         .build();
-    assertThat(UnifiedMatcher.fromProto(listMatcher).match(emptyContext).matched).isFalse();
-
-    Matcher exactMapEmptyKey = Matcher.newBuilder()
-        .setMatcherTree(Matcher.MatcherTree.newBuilder()
-            .setInput(headerInput)
-            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("", matched)))
-        .build();
-    assertThat(UnifiedMatcher.fromProto(exactMapEmptyKey).match(emptyContext).matched).isFalse();
-
-    Matcher prefixMapEmptyKey = Matcher.newBuilder()
-        .setMatcherTree(Matcher.MatcherTree.newBuilder()
-            .setInput(headerInput)
-            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("", matched)))
-        .build();
-    assertThat(UnifiedMatcher.fromProto(prefixMapEmptyKey).match(emptyContext).matched).isFalse();
+    assertThat(UnifiedMatcher.fromProto(listMatcher).match(emptyCtx).matched).isFalse();
 
     Matcher notAbsent = Matcher.newBuilder()
         .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(Matcher.MatcherList.Predicate.newBuilder().setNotMatcher(exactEmpty))
-                .setOnMatch(matched)))
+            .addMatchers(fieldMatcher(
+                Matcher.MatcherList.Predicate.newBuilder().setNotMatcher(exactEmpty).build(),
+                action("matched", false))))
         .build();
-    MatchResult<TypedExtensionConfig> notResult =
-        UnifiedMatcher.fromProto(notAbsent).match(emptyContext);
-    assertThat(notResult.matched).isTrue();
-    assertThat(notResult.actions.get(0).getName()).isEqualTo("matched");
+    assertMatchNames(notAbsent, emptyCtx, true, "matched");
   }
 
   @Test
   public void matcherList_onNoMatch_keepMatchingTrue_returnsNoMatchAndContinuesOuter() {
+    Matcher.MatcherList.Predicate pred = createHeaderMatchPredicate("h1", "v1");
     Matcher innerList = Matcher.newBuilder()
         .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(createHeaderMatchPredicate("h1", "v1"))
-                .setOnMatch(Matcher.OnMatch.newBuilder()
-                    .setAction(TypedExtensionConfig.newBuilder().setName("inner_rule"))
-                    .setKeepMatching(true))))
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("inner_on_no_match"))
-            .setKeepMatching(true))
+            .addMatchers(fieldMatcher(pred, action("inner_rule", true))))
+        .setOnNoMatch(action("inner_on_no_match", true))
         .build();
+    MatchContext ctx = MatchContext.newBuilder().setMetadata(metadataWith("h1", "v1")).build();
+    assertMatchNames(innerList, ctx, false, "inner_rule", "inner_on_no_match");
 
-    // Standalone: inner_rule matches (keep_matching=true), on_no_match has keep_matching=true ->
-    // returns matched=false with both actions accumulated.
-    MatchResult<TypedExtensionConfig> standalone = UnifiedMatcher.fromProto(innerList)
-        .match(MatchContext.newBuilder().setMetadata(metadataWith("h1", "v1")).build());
-    assertThat(standalone.matched).isFalse();
-    assertThat(standalone.actions).hasSize(2);
-    assertThat(standalone.actions.get(0).getName()).isEqualTo("inner_rule");
-    assertThat(standalone.actions.get(1).getName()).isEqualTo("inner_on_no_match");
-
-    // Nested inside outer MatcherList: outer continues to next rule / outer on_no_match.
     Matcher outerList = Matcher.newBuilder()
         .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(createHeaderMatchPredicate("h1", "v1"))
-                .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(innerList)))
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(createHeaderMatchPredicate("h1", "v1"))
-                .setOnMatch(Matcher.OnMatch.newBuilder()
-                    .setAction(TypedExtensionConfig.newBuilder().setName("outer_next")))))
+            .addMatchers(fieldMatcher(pred, Matcher.OnMatch.newBuilder()
+                .setMatcher(innerList).build()))
+            .addMatchers(fieldMatcher(pred, action("outer_next", false))))
         .build();
-    MatchResult<TypedExtensionConfig> nestedResult = UnifiedMatcher.fromProto(outerList)
-        .match(MatchContext.newBuilder().setMetadata(metadataWith("h1", "v1")).build());
-    assertThat(nestedResult.matched).isTrue();
-    assertThat(nestedResult.actions).hasSize(3);
-    assertThat(nestedResult.actions.get(0).getName()).isEqualTo("inner_rule");
-    assertThat(nestedResult.actions.get(1).getName()).isEqualTo("inner_on_no_match");
-    assertThat(nestedResult.actions.get(2).getName()).isEqualTo("outer_next");
+    assertMatchNames(outerList, ctx, true, "inner_rule", "inner_on_no_match", "outer_next");
   }
 
   @Test
   public void noOpMatcher_onNoMatch_keepMatchingTrue_returnsNoMatchAndContinuesOuter() {
-    Matcher noOpLeaf = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("noop_action"))
-            .setKeepMatching(true))
-        .build();
-    MatchResult<TypedExtensionConfig> leafResult = UnifiedMatcher.fromProto(noOpLeaf)
-        .match(MatchContext.newBuilder().build());
-    assertThat(leafResult.matched).isFalse();
-    assertThat(leafResult.actions).hasSize(1);
-    assertThat(leafResult.actions.get(0).getName()).isEqualTo("noop_action");
+    MatchContext emptyCtx = MatchContext.newBuilder().build();
+    Matcher noOpLeaf = Matcher.newBuilder().setOnNoMatch(action("noop_action", true)).build();
+    assertMatchNames(noOpLeaf, emptyCtx, false, "noop_action");
 
     Matcher noOpNested = Matcher.newBuilder()
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setMatcher(Matcher.newBuilder()
-                .setOnNoMatch(Matcher.OnMatch.newBuilder()
-                    .setAction(TypedExtensionConfig.newBuilder().setName("nested_action"))))
+            .setMatcher(Matcher.newBuilder().setOnNoMatch(action("nested_action", false)))
             .setKeepMatching(true))
         .build();
-    MatchResult<TypedExtensionConfig> nestedResult = UnifiedMatcher.fromProto(noOpNested)
-        .match(MatchContext.newBuilder().build());
-    assertThat(nestedResult.matched).isFalse();
-    assertThat(nestedResult.actions).hasSize(1);
-    assertThat(nestedResult.actions.get(0).getName()).isEqualTo("nested_action");
+    assertMatchNames(noOpNested, emptyCtx, false, "nested_action");
 
     Matcher outer = Matcher.newBuilder()
         .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(createHeaderMatchPredicate("h", "v"))
-                .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(noOpLeaf))))
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("outer_fallback")))
+            .addMatchers(fieldMatcher(createHeaderMatchPredicate("h", "v"),
+                Matcher.OnMatch.newBuilder().setMatcher(noOpLeaf).build())))
+        .setOnNoMatch(action("outer_fallback", false))
         .build();
-    MatchResult<TypedExtensionConfig> outerResult = UnifiedMatcher.fromProto(outer)
-        .match(MatchContext.newBuilder().setMetadata(metadataWith("h", "v")).build());
-    assertThat(outerResult.matched).isTrue();
-    assertThat(outerResult.actions).hasSize(2);
-    assertThat(outerResult.actions.get(0).getName()).isEqualTo("noop_action");
-    assertThat(outerResult.actions.get(1).getName()).isEqualTo("outer_fallback");
-  }
-
-  @Test
-  public void matcherTree_nestedInMatcherList_onNoMatchKeepMatching_continuesOuter() {
-    Matcher nestedTree = Matcher.newBuilder()
-        .setMatcherTree(Matcher.MatcherTree.newBuilder()
-            .setInput(TypedExtensionConfig.newBuilder()
-                .setTypedConfig(Any.pack(
-                    HttpRequestHeaderMatchInput.newBuilder().setHeaderName("sub").build())))
-            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
-                .putMap("hit", Matcher.OnMatch.newBuilder()
-                    .setAction(TypedExtensionConfig.newBuilder().setName("tree_hit"))
-                    .setKeepMatching(true)
-                    .build())))
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("tree_no_match"))
-            .setKeepMatching(true))
-        .build();
-    Matcher outer = Matcher.newBuilder()
-        .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(createHeaderMatchPredicate("h", "v"))
-                .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(nestedTree)))
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(createHeaderMatchPredicate("h", "v"))
-                .setOnMatch(Matcher.OnMatch.newBuilder()
-                    .setAction(TypedExtensionConfig.newBuilder().setName("outer_after_tree")))))
-        .build();
-
-    Metadata metadata = metadataWith("h", "v");
-    metadata.put(Metadata.Key.of("sub", Metadata.ASCII_STRING_MARSHALLER), "hit");
-    MatchResult<TypedExtensionConfig> result = UnifiedMatcher.fromProto(outer)
-        .match(MatchContext.newBuilder().setMetadata(metadata).build());
-    assertThat(result.matched).isTrue();
-    assertThat(result.actions).hasSize(3);
-    assertThat(result.actions.get(0).getName()).isEqualTo("tree_hit");
-    assertThat(result.actions.get(1).getName()).isEqualTo("tree_no_match");
-    assertThat(result.actions.get(2).getName()).isEqualTo("outer_after_tree");
+    assertMatchNames(outer, MatchContext.newBuilder().setMetadata(metadataWith("h", "v")).build(),
+        true, "noop_action", "outer_fallback");
   }
 
   @Test
   public void matchContext_builderValidationAndDefaults() {
     assertThrows(NullPointerException.class, () -> MatchContext.newBuilder().setMetadata(null));
-
     MatchContext defaultCtx = MatchContext.newBuilder().setHost(null).build();
     assertThat(defaultCtx.getMetadata()).isNotNull();
     assertThat(defaultCtx.getMetadata().keys()).isEmpty();
     assertThat(defaultCtx.getHost()).isNull();
   }
 
-  @Test
-  public void matcherRunner_genericActionType() {
-    Matcher proto = Matcher.newBuilder()
-        .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                .setPredicate(createHeaderMatchPredicate("h", "v"))
-                .setOnMatch(Matcher.OnMatch.newBuilder()
-                    .setAction(TypedExtensionConfig.newBuilder().setName("parsed-action")))))
+  private static Matcher.OnMatch action(String name, boolean keepMatching) {
+    return Matcher.OnMatch.newBuilder()
+        .setAction(TypedExtensionConfig.newBuilder().setName(name))
+        .setKeepMatching(keepMatching)
         .build();
-    UnifiedMatcher<String> matcher = UnifiedMatcher.fromProto(
-        proto, /* allowKeepMatching= */ false, /* allowEmptyMatcher= */ false,
-        TypedExtensionConfig::getName);
+  }
 
-    List<String> actions = MatcherRunner.checkMatch(
-        matcher, MatchContext.newBuilder().setMetadata(metadataWith("h", "v")).build());
-    assertThat(actions).containsExactly("parsed-action");
-    assertThat(MatcherRunner.checkMatch(matcher, MatchContext.newBuilder().build())).isNull();
+  private static Matcher.MatcherList.FieldMatcher fieldMatcher(
+      Matcher.MatcherList.Predicate predicate, Matcher.OnMatch onMatch) {
+    return Matcher.MatcherList.FieldMatcher.newBuilder()
+        .setPredicate(predicate).setOnMatch(onMatch).build();
+  }
+
+  private static void assertMatchNames(
+      Matcher proto, MatchContext ctx, boolean matched, String... names) {
+    MatchResult<String> result = UnifiedMatcher
+        .fromProto(proto, /* strict= */ false, TypedExtensionConfig::getName)
+        .match(ctx);
+    assertThat(result.matched).isEqualTo(matched);
+    assertThat(result.actions).containsExactly((Object[]) names).inOrder();
   }
 
   private static Matcher.MatcherList.Predicate createHeaderMatchPredicate(

@@ -44,6 +44,8 @@ import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.StatusOr;
 import io.grpc.internal.GrpcUtil;
+import io.grpc.xds.internal.MatcherParser;
+import io.grpc.xds.internal.Matchers.FractionMatcher;
 import io.grpc.xds.internal.matcher.MatchContext;
 import io.grpc.xds.internal.matcher.MatchResult;
 import io.grpc.xds.internal.matcher.UnifiedMatcher;
@@ -172,16 +174,22 @@ final class CompositeFilter implements Filter {
     private static ConfigOrError<CompositeFilterConfig> parseMatcherConfig(
         @Nullable Matcher matcherProto, FilterConfigParseContext context) {
       if (matcherProto == null) {
-        return ConfigOrError.fromConfig(
-            new CompositeFilterConfig(/* matcher= */ null, /* matcherProto= */ null));
+        return ConfigOrError.fromConfig(new CompositeFilterConfig(null, null, ImmutableList.of()));
       }
       try {
+        ImmutableList.Builder<FilterDelegate> delegates = ImmutableList.builder();
         UnifiedMatcher<FilterDelegate> matcher = UnifiedMatcher.fromProto(
             matcherProto,
-            /* allowKeepMatching= */ false,
-            /* allowEmptyMatcher= */ false,
-            action -> createFilterDelegate(action, context));
-        return ConfigOrError.fromConfig(new CompositeFilterConfig(matcher, matcherProto));
+            /* strict= */ true,
+            action -> {
+              FilterDelegate delegate = createFilterDelegate(action, context);
+              if (delegate != FilterDelegate.SKIP) {
+                delegates.add(delegate);
+              }
+              return delegate;
+            });
+        return ConfigOrError.fromConfig(
+            new CompositeFilterConfig(matcher, matcherProto, delegates.build()));
       } catch (IllegalArgumentException | PatternSyntaxException e) {
         String detail = e.getMessage() != null ? e.getMessage() : e.toString();
         return ConfigOrError.fromError("Failed to create matcher: " + detail);
@@ -285,34 +293,20 @@ final class CompositeFilter implements Filter {
     final UnifiedMatcher<FilterDelegate> matcher;
     @Nullable
     private final Matcher matcherProto;
+    final ImmutableList<FilterDelegate> delegates;
 
     CompositeFilterConfig(
-        @Nullable UnifiedMatcher<FilterDelegate> matcher, @Nullable Matcher matcherProto) {
-      Preconditions.checkArgument(
-          (matcher == null) == (matcherProto == null),
-          "matcher and matcherProto must both be null or both non-null");
+        @Nullable UnifiedMatcher<FilterDelegate> matcher,
+        @Nullable Matcher matcherProto,
+        ImmutableList<FilterDelegate> delegates) {
       this.matcher = matcher;
       this.matcherProto = matcherProto;
+      this.delegates = delegates;
     }
 
     @Override
     public String typeUrl() {
       return TYPE_URL_EXTENSION_WITH_MATCHER;
-    }
-
-    @Override
-    public List<NamedFilterConfig> directNestedFilterConfigs(boolean isServer) {
-      if (matcher == null) {
-        return Collections.emptyList();
-      }
-      List<NamedFilterConfig> nested = new ArrayList<>();
-      matcher.forEachAction(delegate -> {
-        if (delegate == FilterDelegate.SKIP || delegate.unsupportedError(isServer) != null) {
-          return;
-        }
-        nested.addAll(delegate.configs);
-      });
-      return Collections.unmodifiableList(nested);
     }
 
     @Override
@@ -381,24 +375,10 @@ final class CompositeFilter implements Filter {
       if (samplePercent == null) {
         return 1_000_000;
       }
-      long numerator = Integer.toUnsignedLong(samplePercent.getNumerator());
-      long rate;
-      switch (samplePercent.getDenominator()) {
-        case HUNDRED:
-          rate = numerator * 10_000L;
-          break;
-        case TEN_THOUSAND:
-          rate = numerator * 100L;
-          break;
-        case MILLION:
-          rate = numerator;
-          break;
-        case UNRECOGNIZED:
-        default:
-          throw new IllegalArgumentException(
-              "Unknown denominator type: " + samplePercent.getDenominator());
-      }
-      return (int) Math.min(rate, 1_000_000L);
+      FractionMatcher fraction = MatcherParser.parseFractionMatcher(samplePercent);
+      long numerator = Integer.toUnsignedLong(fraction.numerator());
+      long scale = 1_000_000L / fraction.denominator();
+      return (int) Math.min(numerator * scale, 1_000_000L);
     }
 
     boolean shouldExecute() {
@@ -414,7 +394,7 @@ final class CompositeFilter implements Filter {
 
   private static CompositeFilterConfig effectiveConfig(
       FilterConfig config, @Nullable FilterConfig overrideConfig) {
-    return overrideConfig instanceof CompositeFilterConfig
+    return overrideConfig != null
         ? (CompositeFilterConfig) overrideConfig : (CompositeFilterConfig) config;
   }
 
@@ -484,19 +464,14 @@ final class CompositeFilter implements Filter {
       CompositeFilterConfig effective,
       boolean isServer,
       Function<List<NamedFilterConfig>, I> buildChain) {
-    // Keyed by FilterDelegate instance identity.
-    IdentityHashMap<FilterDelegate, StatusOr<I>> resolved = new IdentityHashMap<>();
-    effective.matcher.forEachAction(delegate -> {
-      if (delegate == FilterDelegate.SKIP || resolved.containsKey(delegate)) {
-        return;
-      }
+    IdentityHashMap<FilterDelegate, StatusOr<I>> resolved =
+        new IdentityHashMap<>(effective.delegates.size());
+    for (FilterDelegate delegate : effective.delegates) {
       Status unsupportedError = delegate.unsupportedError(isServer);
-      if (unsupportedError != null) {
-        resolved.put(delegate, StatusOr.fromStatus(unsupportedError));
-        return;
-      }
-      resolved.put(delegate, StatusOr.fromValue(buildChain.apply(delegate.configs)));
-    });
+      resolved.put(delegate, unsupportedError != null
+          ? StatusOr.fromStatus(unsupportedError)
+          : StatusOr.fromValue(buildChain.apply(delegate.configs)));
+    }
     return Collections.unmodifiableMap(resolved);
   }
 
@@ -527,10 +502,6 @@ final class CompositeFilter implements Filter {
       return StatusOr.fromStatus(
           Status.UNAVAILABLE.withDescription("no match found in composite filter"));
     }
-    if (matchResult.actions.size() != 1) {
-      return StatusOr.fromStatus(Status.INTERNAL.withDescription(
-          "composite filter: matcher succeeded but did not return actions"));
-    }
     FilterDelegate delegate = matchResult.actions.get(0);
     if (delegate == FilterDelegate.SKIP) {
       return StatusOr.fromValue(null);
@@ -540,12 +511,7 @@ final class CompositeFilter implements Filter {
           fullMethodName);
       return StatusOr.fromValue(null);
     }
-    StatusOr<I> interceptor = interceptorsMap.get(delegate);
-    if (interceptor == null) {
-      return StatusOr.fromStatus(Status.INTERNAL.withDescription(
-          "no filter chain found for matched composite filter action"));
-    }
-    return interceptor;
+    return interceptorsMap.get(delegate);
   }
 
   /**
@@ -623,12 +589,13 @@ final class CompositeFilter implements Filter {
     public void cancel(@Nullable String message, @Nullable Throwable cause) {
       ClientCall<ReqT, RespT> callToCancel;
       synchronized (this) {
+        if (cancelled) {
+          return;
+        }
+        cancelled = true;
         if (!delegateStarted) {
-          if (!cancelled) {
-            cancelled = true;
-            cancelMessage = message;
-            cancelCause = cause;
-          }
+          cancelMessage = message;
+          cancelCause = cause;
           return;
         }
         callToCancel = delegate;
@@ -644,25 +611,15 @@ final class CompositeFilter implements Filter {
         started = true;
       }
 
-      // Per gRFC A106 (grpc/proposal#520 L785), client match host is the channel authority,
-      // matching xDS virtual-host routing and ExternalProcessorClientInterceptor.java:698.
+      // Client match host is the channel authority, matching xDS virtual-host routing.
       StatusOr<ClientInterceptor> selected = selectInterceptor(
           matcher, interceptorsMap, headers, method.getFullMethodName(), next.authority());
       if (!selected.hasValue()) {
-        failCall(responseListener, selected.getStatus());
-        return;
-      }
-
-      Status cancelledStatus = null;
-      synchronized (this) {
-        if (cancelled) {
+        synchronized (this) {
           delegate = noopCall();
           delegateStarted = true;
-          cancelledStatus = statusFromCancel(cancelMessage, cancelCause);
         }
-      }
-      if (cancelledStatus != null) {
-        responseListener.onClose(cancelledStatus, new Metadata());
+        responseListener.onClose(selected.getStatus(), new Metadata());
         return;
       }
 
@@ -671,64 +628,30 @@ final class CompositeFilter implements Filter {
           ? next.newCall(method, callOptions)
           : interceptor.interceptCall(method, callOptions, next);
 
-      boolean cancelledBeforeStart = false;
-      String pendingCancelMessage = null;
-      Throwable pendingCancelCause = null;
-      synchronized (this) {
-        if (cancelled) {
-          delegate = noopCall();
-          delegateStarted = true;
-          cancelledBeforeStart = true;
-          pendingCancelMessage = cancelMessage;
-          pendingCancelCause = cancelCause;
-        } else {
-          delegate = realCall;
-        }
-      }
-      if (cancelledBeforeStart) {
-        realCall.cancel(pendingCancelMessage, pendingCancelCause);
-        responseListener.onClose(
-            statusFromCancel(pendingCancelMessage, pendingCancelCause), new Metadata());
-        return;
-      }
-
+      // Publish before start() so re-entrant listener callbacks reach realCall, while keeping
+      // delegateStarted false until start() returns so cancel() never runs pre-start (e.g.,
+      // FaultFilter initializes its delegate inside start()).
+      delegate = realCall;
       boolean startSucceeded = false;
       try {
         realCall.start(responseListener, headers);
         startSucceeded = true;
       } finally {
         boolean flushCancel = false;
+        String pendingMessage = null;
+        Throwable pendingCause = null;
         synchronized (this) {
           delegateStarted = true;
           if (startSucceeded && cancelled) {
             flushCancel = true;
-            pendingCancelMessage = cancelMessage;
-            pendingCancelCause = cancelCause;
+            pendingMessage = cancelMessage;
+            pendingCause = cancelCause;
           }
         }
         if (flushCancel) {
-          realCall.cancel(pendingCancelMessage, pendingCancelCause);
+          realCall.cancel(pendingMessage, pendingCause);
         }
       }
-    }
-
-    private void failCall(Listener<RespT> responseListener, Status status) {
-      synchronized (this) {
-        delegate = noopCall();
-        delegateStarted = true;
-      }
-      responseListener.onClose(status, new Metadata());
-    }
-
-    private static Status statusFromCancel(@Nullable String message, @Nullable Throwable cause) {
-      Status status = Status.CANCELLED;
-      if (message != null) {
-        status = status.withDescription(message);
-      }
-      if (cause != null) {
-        status = status.withCause(cause);
-      }
-      return status;
     }
 
     @Override

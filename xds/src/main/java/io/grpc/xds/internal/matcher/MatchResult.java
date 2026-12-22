@@ -58,7 +58,7 @@ public final class MatchResult<A> {
   static <A> MatchResult<A> noMatch(List<A> actions) {
     return new MatchResult<>(actions, false);
   }
-
+  
   static <A> MatchResult<A> noMatch() {
     return new MatchResult<>(Collections.emptyList(), false);
   }
